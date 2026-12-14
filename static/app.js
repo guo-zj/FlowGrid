@@ -528,16 +528,16 @@ function ticks(sc, lo, hi) {
   return { major, minor };
 }
 function tickLabel(ctx, tk, x, y, align) {
-  ctx.font = '11px system-ui, sans-serif';
+  ctx.font = '11px "Open Sans", system-ui, sans-serif';
   if (tk.t != null) { ctx.textAlign = align; ctx.fillText(tk.t, x, y); return; }
   const base = (tk.neg ? '−10' : '10'), ex = String(tk.e);
   const wb = ctx.measureText(base).width;
-  ctx.font = '8.5px system-ui, sans-serif';
+  ctx.font = '8.5px "Open Sans", system-ui, sans-serif';
   const we = ctx.measureText(ex).width, w = wb + we;
   const x0 = align === 'center' ? x - w / 2 : x - w;
   ctx.textAlign = 'left';
   ctx.fillText(ex, x0 + wb, y - 5);
-  ctx.font = '11px system-ui, sans-serif';
+  ctx.font = '11px "Open Sans", system-ui, sans-serif';
   ctx.fillText(base, x0, y);
 }
 function drawAxes(ctx, p, yTicks) {
@@ -563,7 +563,7 @@ function drawAxes(ctx, p, yTicks) {
 }
 function message(p, text) {
   const ctx = p.el.base.getContext('2d'), L = p.L;
-  ctx.fillStyle = '#66727f'; ctx.font = '12px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#66727f'; ctx.font = '12px "Open Sans", system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText(text, L.w / 2, L.h / 2);
   p.ok = false; p.el.n.textContent = '';
 }
@@ -668,7 +668,7 @@ function renderOverlay(p) {
     ctx.restore();
     const c = countOf(s, g.id), par = countOf(s, g.parent);
     const text = g.name + '  ' + c.toLocaleString() + ' (' + (par ? (100 * c / par).toFixed(1) : '0.0') + '%)';
-    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.font = '600 11px "Open Sans", system-ui, sans-serif';
     const w = ctx.measureText(text).width + 8;
     bx = Math.max(ML + 2, Math.min(bx, ML + pw - w - 2)); by = Math.max(MT + 2, Math.min(by, MT + ph - 18));
     ctx.fillStyle = 'rgba(255,255,255,.88)'; ctx.fillRect(bx, by, w, 16);
@@ -976,9 +976,16 @@ function rename(g, x, y) {
   i.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') end(true); if (e.key === 'Escape') end(false); };
   i.onblur = () => end(true);
 }
+const TOOL_HINT = {
+  pointer: 'Pointer: click a gate to select it, drag to move, drag a handle to resize. Double-click inside a gate to plot it.',
+  polygon: 'Polygon: click to add points, double-click (or click the first point) to close. Esc cancels.',
+  rect: 'Rectangle: drag on a dot plot; on a histogram it draws a range. Esc cancels.',
+  ellipse: 'Ellipse: drag on a dot plot. Esc cancels.',
+};
 function setTool(t) {
   tool = t; draw = null;
   document.querySelectorAll('#tools button').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+  $('#toolHint').textContent = TOOL_HINT[t] || '';
   S.plots.forEach(p => p.el.ov.style.cursor = t === 'pointer' ? 'default' : 'crosshair');
   refresh();
 }
@@ -1425,7 +1432,7 @@ function runKin() {
 }
 function setView(v) {
   view = v;
-  $('#gridWrap').hidden = v !== 'plots'; $('#kinView').hidden = v !== 'kin';
+  $('#plotsPane').hidden = v !== 'plots'; $('#kinView').hidden = v !== 'kin';
   document.querySelectorAll('#views button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
   if (v === 'kin') { kinFormKey = ''; runKin(); }
 }
@@ -1530,7 +1537,7 @@ function drawKin(rows, c) {
   const s0 = rows[0].s0, s1 = rows[0].s1;
   ctx.fillStyle = 'rgba(11,107,203,.06)'; ctx.fillRect(px(Math.max(s0, x0)), Tp, px(Math.min(s1, x1)) - px(Math.max(s0, x0)), H - Tp - B);
   if (c.base === 'window') { ctx.fillStyle = 'rgba(0,0,0,.06)'; ctx.fillRect(px(Math.max(c.b0, x0)), Tp, Math.max(0, px(Math.min(c.b1, x1)) - px(Math.max(c.b0, x0))), H - Tp - B); }
-  ctx.strokeStyle = '#9aa5b1'; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#66727f';
+  ctx.strokeStyle = '#9aa5b1'; ctx.lineWidth = 1; ctx.font = '11px "Open Sans", system-ui, sans-serif'; ctx.fillStyle = '#66727f';
   ctx.beginPath(); ctx.moveTo(L, Tp); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
   ticks('lin', x0, x1).major.forEach(t => { const x = px(t.u); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.textAlign = 'center'; ctx.fillText(t.t, x, H - B + 15); });
   ticks('lin', y0, y1).major.forEach(t => { const y = py(t.u); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(t.t, L - 6, y + 4); });
@@ -1693,8 +1700,16 @@ $('#fImport').onclick = async () => {
 
 /* ---------------- toolbar, keys, persistence ---------------- */
 document.querySelectorAll('#tools button').forEach(b => b.onclick = () => setTool(b.dataset.tool));
-$('#addDot').onclick = () => addPlot('dot', (S.plots.find(p => p.id === focusId) || {}).pop);
-$('#addHist').onclick = () => addPlot('hist', (S.plots.find(p => p.id === focusId) || {}).pop);
+const addMenu = open => { $('#addMenu').hidden = !open; $('#addBtn').setAttribute('aria-expanded', open); $('#addBtn').classList.toggle('on', open); if (open) $('#addDot').focus(); };
+$('#addBtn').onclick = () => addMenu($('#addMenu').hidden);
+$('#addDot').onclick = () => { addMenu(false); addPlot('dot', (S.plots.find(p => p.id === focusId) || {}).pop); };
+$('#addHist').onclick = () => { addMenu(false); addPlot('hist', (S.plots.find(p => p.id === focusId) || {}).pop); };
+$('#addMenu').onkeydown = e => {
+  const items = [$('#addDot'), $('#addHist')], i = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') { e.stopPropagation(); addMenu(false); $('#addBtn').focus(); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus(); }
+};
+document.addEventListener('pointerdown', e => { if (!$('#addMenu').hidden && !e.target.closest('.addwrap')) addMenu(false); }, true);
 document.addEventListener('keydown', e => {
   if (e.target.closest('input,select,textarea,dialog')) return;
   if (e.key === 'Escape') { closePop(); if (applyMode) { applyMode = null; renderTree(); refresh(); } else if (draw) { draw = null; refresh(); } else setTool('pointer'); }
@@ -1749,4 +1764,5 @@ async function init() {
   const op = sessionStorage.getItem('flowgrid.opened');
   if (op) { sessionStorage.removeItem('flowgrid.opened'); note = 'Opened ' + op + '. The previous analysis was backed up in ~/.flowgrid/backups.'; refresh(); }
 }
+$('#toolHint').textContent = TOOL_HINT.pointer;
 init();

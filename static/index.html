@@ -10,18 +10,8 @@
 <header id="bar">
   <div class="brand">FlowGrid</div>
   <div class="group">
-    <button id="openBtn" title="Open a saved analysis (Ctrl+O)">Open…</button>
-    <button id="saveBtn" title="Save the analysis to a file (Ctrl+S)">Save…</button>
-  </div>
-  <div class="group" id="tools" role="toolbar" aria-label="Gate tools">
-    <button data-tool="pointer" class="on" title="Select and edit gates (V)">Pointer</button>
-    <button data-tool="polygon" title="Polygon gate (P). Click to add points, double-click to close.">Polygon</button>
-    <button data-tool="rect" title="Rectangle gate (R). On a histogram this draws a range.">Rectangle</button>
-    <button data-tool="ellipse" title="Ellipse gate (E)">Ellipse</button>
-  </div>
-  <div class="group">
-    <button id="addDot" title="Add a two-parameter plot">+ Dot plot</button>
-    <button id="addHist" title="Add a histogram">+ Histogram</button>
+    <button id="openBtn" class="ib" title="Open a saved analysis (Ctrl+O)" aria-label="Open a saved analysis"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 13V3.5h4.2l1.5 1.6h6.3V7"/><path d="M1.5 13l2.2-6h11l-2.2 6z"/></svg></button>
+    <button id="saveBtn" class="ib" title="Save the analysis to a file (Ctrl+S)" aria-label="Save the analysis to a file"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h9l2 2v9h-11z"/><path d="M5 2.5v3.5h5.5V2.5"/><rect x="4.5" y="9" width="7" height="4.5"/></svg></button>
   </div>
   <div class="group" id="views" role="tablist" aria-label="View">
     <button data-view="plots" class="on" title="Plot grid">Plots</button>
@@ -46,7 +36,25 @@
       <div id="pars"></div>
     </section>
   </aside>
-  <div id="gridWrap"><div id="grid"></div></div>
+  <div id="plotsPane">
+    <div id="plotBar">
+      <div class="group" id="tools" role="toolbar" aria-label="Gate tools">
+        <button data-tool="pointer" class="ib on" title="Pointer (V): select, move and resize gates" aria-label="Pointer"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path class="f" d="M3.5 1.8l8.8 6.3-3.9.6 2.2 4.2-1.6.8-2.2-4.2-3.3 2.6z"/></svg></button>
+        <button data-tool="polygon" class="ib" title="Polygon gate (P): click to add points, double-click to close" aria-label="Polygon gate"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5L8.2 2l5.3 4.2-2.2 7.3H4.2z"/><circle class="f" cx="3" cy="5.5" r="1.3"/><circle class="f" cx="8.2" cy="2" r="1.3"/><circle class="f" cx="13.5" cy="6.2" r="1.3"/><circle class="f" cx="11.3" cy="13.5" r="1.3"/><circle class="f" cx="4.2" cy="13.5" r="1.3"/></svg></button>
+        <button data-tool="rect" class="ib" title="Rectangle gate (R): drag; on a histogram this draws a range" aria-label="Rectangle gate"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx=".5"/></svg></button>
+        <button data-tool="ellipse" class="ib" title="Ellipse gate (E): drag" aria-label="Ellipse gate"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.3" ry="4.3"/></svg></button>
+      </div>
+      <div class="addwrap">
+        <button id="addBtn" class="ib" title="Add a plot" aria-label="Add a plot" aria-haspopup="menu" aria-expanded="false"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11"/></svg></button>
+        <div id="addMenu" role="menu" hidden>
+          <button id="addDot" role="menuitem" title="Add a two-parameter plot"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2v11.5H14"/><circle class="f" cx="6" cy="9" r="1"/><circle class="f" cx="8" cy="6.5" r="1"/><circle class="f" cx="10.5" cy="8" r="1"/><circle class="f" cx="11.5" cy="4.5" r="1"/></svg>Dot plot</button>
+          <button id="addHist" role="menuitem" title="Add a histogram"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2v11.5H14"/><path class="f" d="M4.5 13.5V10h2v3.5zM7 13.5V5h2v8.5zM9.5 13.5V8h2v5.5z"/></svg>Histogram</button>
+        </div>
+      </div>
+      <div id="toolHint"></div>
+    </div>
+    <div id="gridWrap"><div id="grid"></div></div>
+  </div>
   <div id="kinView" hidden>
     <div id="kinForm"></div>
     <div id="kinNote"></div>
