@@ -9,10 +9,10 @@ const T = { lin: v => v, log: v => Math.log10(v > 1 ? v : 1), biex: v => Math.as
 const INV = { lin: u => u, log: u => Math.pow(10, u), biex: u => COF * Math.sinh(u * LN10) };
 const COLORS = ['#d1362b', '#1f77d0', '#1e9e58', '#b3579f', '#d98a14', '#0f9aa8', '#7a5cd6', '#6b7a1f'];
 
-const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], nextPlot: 1, nextGate: 1 };
+const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], derived: [], kin: {}, nextPlot: 1, nextGate: 1 };
 let tool = 'pointer', sel = null, focusId = null, draw = null, drag = null;   // sel is the selected gate object
 let note = null;  // one-off message (e.g. Apply gating result) shown until the active sample changes
-let applyMode = null;        // while choosing targets for "Apply gating": {src, checked:Set}
+let applyMode = null;        // while choosing targets: {kind:'gates'|'param', src, checked:Set, name?, info?: Map(path -> reason or '')}
 const samples = new Map();   // path -> {state:'loading'|'ok'|'error', ...}
 let fileOrder = [];          // every file path, in tree order
 const fileInfo = new Map();  // path -> {name, root}
@@ -89,6 +89,7 @@ function sampleOf(path) {
     samples.set(path, s);
     api('/api/fcs?path=' + encodeURIComponent(path)).then(r => r.arrayBuffer()).then(buf => {
       Object.assign(s, parseFCS(buf), { state: 'ok' });
+      syncDerived(s);
       evict();
       if (path === S.active && !S.plots.length) defaultPlots();
       refresh(true);
@@ -106,18 +107,22 @@ const shortName = (name, dir) => { name = name.replace(/\.fcs$/i, ''); return di
 const baseName = path => { const f = fileInfo.get(path); return f ? f.short : path.split('/').pop().replace(/\.fcs$/i, ''); };
 const paramText = pr => pr.label ? pr.label + ' (' + pr.name + ')' : pr.name;
 const defaultScale = name => /^(fsc|ssc|time|event|imageflag)|-w$/i.test(name) ? 'lin' : 'log';
+const scaleFor = (s, name) => { const i = s.pidx.get(name), q = i == null ? null : s.params[i]; return q && q.derived ? q.scale : defaultScale(name); };
 
+// Derived parameters (ratios) often sit below 1, so their log scale floors at 1e-6 instead of 1.
+const DLOG = v => Math.log10(v > 1e-6 ? v : 1e-6);
+const fwd = (s, pi, sc) => sc === 'log' && s.params[pi] && s.params[pi].derived ? DLOG : T[sc];
 function tcol(s, pi, sc) {
   if (sc === 'lin') return s.cols[pi];
   const k = pi + sc;
   let a = s.tc.get(k);
-  if (!a) { const c = s.cols[pi], f = T[sc]; a = new Float32Array(s.n); for (let i = 0; i < s.n; i++) a[i] = f(c[i]); s.tc.set(k, a); }
+  if (!a) { const c = s.cols[pi], f = fwd(s, pi, sc); a = new Float32Array(s.n); for (let i = 0; i < s.n; i++) a[i] = f(c[i]); s.tc.set(k, a); }
   return a;
 }
 
 function autoRange(s, pi, sc) {
   const col = s.cols[pi], step = Math.max(1, Math.floor(s.n / 8000)), a = [];
-  for (let i = 0; i < s.n; i += step) a.push(col[i]);
+  for (let i = 0; i < s.n; i += step) if (isFinite(col[i])) a.push(col[i]);
   a.sort((x, y) => x - y);
   if (!a.length) return sc === 'lin' ? [0, 1] : [0, 6];
   const q = f => a[Math.min(a.length - 1, Math.floor(f * a.length))], mn = a[0], mx = a[a.length - 1];
@@ -126,6 +131,12 @@ function autoRange(s, pi, sc) {
     if (/^(time|event)/i.test(s.params[pi].name)) { lo = mn; hi = mx; }
     if (!(hi > lo)) hi = lo + 1;
     return [lo, hi];
+  }
+  if (sc === 'log' && s.params[pi].derived) {
+    const pos = a.filter(v => v > 1e-6);
+    if (!pos.length) return [-1, 1];
+    const lo = Math.floor(Math.log10(pos[Math.floor(pos.length * 0.002)])), hi = Math.log10(pos[pos.length - 1]) + 0.04;
+    return [lo, Math.max(hi, lo + 1)];
   }
   if (sc === 'log') {
     const pos = a.filter(v => v >= 1);
@@ -136,6 +147,90 @@ function autoRange(s, pi, sc) {
   }
   const lo = T.biex(Math.min(q(0.002), -100)), hi = T.biex(Math.max(mx, 1000)) * 1.03;
   return [lo, hi];
+}
+
+/* ---------------- derived parameters ---------------- */
+// S.derived: [{sample, name, expr, scale}]. Like gates, each belongs to one FCS file.
+// expr uses + - * / ( ), numbers and [parameter] references by $PnN name (labels are accepted
+// while typing and rewritten to $PnN). The column is computed when the sample loads.
+const derivedOf = path => S.derived.filter(d => d.sample === path);
+function parseFormula(src, resolve) {
+  const toks = [];
+  for (let i = 0; i < src.length;) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === '[') {
+      const j = src.indexOf(']', i);
+      if (j < 0) throw new Error('A "[" has no matching "]".');
+      const nm = src.slice(i + 1, j).trim(), r = resolve(nm);
+      if (!r) throw new Error('This sample has no parameter "' + nm + '".');
+      toks.push({ t: 'p', v: r }); i = j + 1; continue;
+    }
+    const m = /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(src.slice(i));
+    if (m) { toks.push({ t: 'n', v: parseFloat(m[0]) }); i += m[0].length; continue; }
+    if ('+-*/()'.includes(c)) { toks.push({ t: c }); i++; continue; }
+    throw new Error('Unexpected "' + c + '". Put parameter names in square brackets, for example [BL1-A].');
+  }
+  if (!toks.length) throw new Error('Enter a formula.');
+  let k = 0;
+  const out = [], peek = () => toks[k] && toks[k].t, show = t => t.t === 'p' ? '[' + t.v + ']' : t.t === 'n' ? String(t.v) : t.t;
+  const expr = () => { term(); while (peek() === '+' || peek() === '-') { const o = toks[k++].t; term(); out.push({ t: o }); } };
+  const term = () => { unary(); while (peek() === '*' || peek() === '/') { const o = toks[k++].t; unary(); out.push({ t: o }); } };
+  const unary = () => { if (peek() === '-') { k++; unary(); out.push({ t: 'neg' }); } else if (peek() === '+') { k++; unary(); } else atom(); };
+  const atom = () => {
+    const t = toks[k];
+    if (!t) throw new Error('The formula ends too early.');
+    if (t.t === 'n' || t.t === 'p') { k++; out.push(t); return; }
+    if (t.t === '(') { k++; expr(); if (peek() !== ')') throw new Error('A "(" has no matching ")".'); k++; return; }
+    throw new Error('Expected a number or [parameter] before "' + show(t) + '".');
+  };
+  expr();
+  if (k < toks.length) throw new Error('Unexpected "' + show(toks[k]) + '".');
+  return { rpn: out, refs: [...new Set(out.filter(t => t.t === 'p').map(t => t.v))] };
+}
+const OPS = { '+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b, '/': (a, b) => a / b };
+function evalFormula(rpn, s) {
+  const n = s.n, st = [], num = v => typeof v === 'number';
+  for (const t of rpn) {
+    if (t.t === 'n') st.push(t.v);
+    else if (t.t === 'p') st.push(s.cols[s.pidx.get(t.v)]);
+    else if (t.t === 'neg') { const a = st.pop(); if (num(a)) st.push(-a); else { const r = new Float32Array(n); for (let i = 0; i < n; i++) r[i] = -a[i]; st.push(r); } }
+    else {
+      const b = st.pop(), a = st.pop(), f = OPS[t.t];
+      if (num(a) && num(b)) { st.push(f(a, b)); continue; }
+      const r = new Float32Array(n);
+      if (num(a)) for (let i = 0; i < n; i++) r[i] = f(a, b[i]);
+      else if (num(b)) for (let i = 0; i < n; i++) r[i] = f(a[i], b);
+      else for (let i = 0; i < n; i++) r[i] = f(a[i], b[i]);
+      st.push(r);
+    }
+  }
+  const v = st.pop();
+  return num(v) ? new Float32Array(n).fill(v) : v;
+}
+// Rebuild a loaded sample's derived columns from S.derived. Clears its caches.
+function syncDerived(s) {
+  if (!s || s.state !== 'ok') return;
+  if (s.nBase == null) s.nBase = s.params.length;
+  s.params.length = s.nBase; s.cols.length = s.nBase;
+  s.pidx = new Map(s.params.map((q, i) => [q.name, i]));
+  s.tc.clear(); s.masks.clear(); s.counts.clear();
+  s.derr = new Map();
+  for (const d of derivedOf(s.path)) {
+    try {
+      if (s.pidx.has(d.name)) throw new Error('Its name is already used by another parameter.');
+      const f = parseFormula(d.expr, nm => s.pidx.has(nm) ? nm : null);
+      s.cols.push(evalFormula(f.rpn, s));
+      s.params.push({ name: d.name, label: '', derived: true, expr: d.expr, scale: d.scale });
+      s.pidx.set(d.name, s.params.length - 1);
+    } catch (e) { s.derr.set(d.name, e.message); }
+  }
+}
+function derivedChanged(path, names) {
+  const s = samples.get(path);
+  syncDerived(s);
+  S.plots.forEach(p => { if (plotPath(p) === path) { if (names.includes(p.x)) p.xr = null; if (names.includes(p.y)) p.yr = null; } });
+  headers(); refresh(true); save();
 }
 
 /* ---------------- gates ---------------- */
@@ -170,8 +265,8 @@ function countOf(s, id) {
   maskFor(s, id);
   return s.counts.get(id);
 }
-function computeMask(s, g) {
-  const n = s.n, m = new Uint8Array(n), par = maskFor(s, g.parent);
+function computeMask(s, g, par = maskFor(s, g.parent)) {
+  const n = s.n, m = new Uint8Array(n);
   const xi = s.pidx.get(g.x);
   if (xi == null) return m;
   const X = tcol(s, xi, g.xs), q = g.g;
@@ -485,7 +580,7 @@ function renderBase(p) {
   const xi = s.pidx.get(p.x), yi = p.y == null ? null : s.pidx.get(p.y);
   axisButtons(p, s);
   if (p.pop && !gate(path, p.pop)) return message(p, 'This population is not gated in this sample. Use Apply gating.');
-  if (xi == null || (p.y != null && yi == null)) return message(p, 'This sample has no parameter ' + (xi == null ? p.x : p.y));
+  if (xi == null || (p.y != null && yi == null)) { const nm = xi == null ? p.x : p.y; return message(p, 'This sample has no parameter ' + nm + (S.derived.some(d => d.name === nm) ? '. Apply it from the Parameters panel.' : '')); }
   if (!p.xr) p.xr = autoRange(s, xi, p.xs);
   if (p.y != null && !p.yr) p.yr = autoRange(s, yi, p.ys);
   const m = maskFor(s, p.pop), n = s.n, { pw, ph } = L;
@@ -606,7 +701,8 @@ function refresh(base) {
     S.plots.forEach(p => { if (dirty.has(p.id)) renderBase(p); });
     dirty.clear();
     S.plots.forEach(renderOverlay);
-    renderPops(); status();
+    renderPops(); renderParsIfChanged(); status();
+    if (view === 'kin') scheduleKin();
   });
 }
 
@@ -692,13 +788,13 @@ function findSpot(gw, gh) {
 function addPlot(kind, pop, x, y) {
   const s = samples.get(S.active);
   if (!s || s.state !== 'ok') { $('#status').textContent = 'Select a sample in the tree first.'; return null; }
-  const names = s.params.map(q => q.name), has = n => names.includes(n);
+  const names = s.params.filter(q => !q.derived).map(q => q.name), has = n => names.includes(n);
   const fl = names.find(n => !/^(fsc|ssc|time|event|imageflag)/i.test(n)) || names[0];
   if (!x) x = kind === 'hist' ? fl : has('FSC-A') ? 'FSC-A' : names[0];
   if (kind !== 'hist' && !y) y = has('SSC-A') ? 'SSC-A' : names[Math.min(1, names.length - 1)];
   const gw = 17, gh = 16, [gx, gy] = findSpot(gw, gh);
   const p = { id: 'p' + S.nextPlot++, gx, gy, gw, gh, sample: null, pop: pop || null, x, y: kind === 'hist' ? null : y,
-    xs: defaultScale(x), ys: kind === 'hist' ? 'lin' : defaultScale(y), xr: null, yr: null };
+    xs: scaleFor(s, x), ys: kind === 'hist' ? 'lin' : scaleFor(s, y), xr: null, yr: null };
   S.plots.push(p); makePlot(p); headers(); growGrid(); focusPlot(p); refresh([p.id]); save();
   p.el.root.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   return p;
@@ -734,10 +830,14 @@ function axisPopover(p, ax, anchor) {
   const K = ax === 'x' ? { n: 'x', s: 'xs', r: 'xr' } : { n: 'y', s: 'ys', r: 'yr' };
   const build = () => {
     pop.replaceChildren();
-    const selp = el('select'); selp.size = Math.min(12, s.params.length);
-    s.params.forEach(q => selp.append(new Option(paramText(q), q.name)));
+    const selp = el('select'), dv = s.params.filter(q => q.derived);
+    selp.size = Math.min(14, s.params.length + (dv.length ? 2 : 0));
+    const gm = el('optgroup'); gm.label = 'Measured';
+    s.params.filter(q => !q.derived).forEach(q => gm.append(new Option(paramText(q), q.name)));
+    selp.append(gm);
+    if (dv.length) { const gd = el('optgroup'); gd.label = 'Derived'; dv.forEach(q => gd.append(new Option(q.name + '  = ' + q.expr, q.name))); selp.append(gd); }
     selp.value = p[K.n];
-    selp.onchange = () => { p[K.n] = selp.value; p[K.s] = defaultScale(selp.value); p[K.r] = null; apply(); };
+    selp.onchange = () => { p[K.n] = selp.value; p[K.s] = scaleFor(s, selp.value); p[K.r] = null; apply(); };
     const seg = el('div', 'seg');
     [['lin', 'Linear'], ['log', 'Log'], ['biex', 'Biex']].forEach(([k, t]) => {
       const b = el('button', p[K.s] === k ? 'on' : '', t); b.type = 'button';
@@ -747,10 +847,11 @@ function axisPopover(p, ax, anchor) {
     const rng = el('div', 'rng'), lo = el('input'), hi = el('input'), auto = el('button', '', 'Auto'); auto.type = 'button';
     const r = p[K.r];
     if (r) { lo.value = +INV[p[K.s]](r[0]).toPrecision(4); hi.value = +INV[p[K.s]](r[1]).toPrecision(4); }
+    const pi = s.pidx.get(p[K.n]), f = pi == null ? T[p[K.s]] : fwd(s, pi, p[K.s]);
     const setR = () => {
       const a = parseFloat(lo.value), b = parseFloat(hi.value);
       if (!isFinite(a) || !isFinite(b)) return;
-      const u = [T[p[K.s]](a), T[p[K.s]](b)];
+      const u = [f(a), f(b)];
       if (u[1] > u[0]) { p[K.r] = u; refresh([p.id]); save(); }
     };
     lo.onchange = hi.onchange = setR;
@@ -889,7 +990,8 @@ function renderTree() {
   tree.replaceChildren();
   fileOrder = []; fileInfo.clear();
   if (!S.folders.length) tree.append(el('div', 'empty', 'No folders yet. Use "+ Folder" to import a folder of .fcs files.'));
-  const am = applyMode;
+  const am = applyMode, pm = am && am.kind === 'param';
+  const eligible = f => !pm || (am.info && am.info.get(f) === '');
   const box = (checked, some, onchange, label) => {
     const c = el('input', 'ck'); c.type = 'checkbox'; c.checked = checked; c.indeterminate = !checked && some;
     c.setAttribute('aria-label', label);
@@ -902,7 +1004,7 @@ function renderTree() {
     const caret = el('button', 'caret', open ? '\u2212' : '+'); caret.title = open ? 'Collapse' : 'Expand';
     row.append(caret);
     if (am) {
-      const fs = filesUnder(n).filter(f => f !== am.src), k = fs.filter(f => am.checked.has(f)).length;
+      const fs = filesUnder(n).filter(f => f !== am.src && eligible(f)), k = fs.filter(f => am.checked.has(f)).length;
       const c = box(fs.length > 0 && k === fs.length, k > 0, on => fs.forEach(f => on ? am.checked.add(f) : am.checked.delete(f)), 'Select every sample in ' + n.name);
       c.disabled = !fs.length;
       row.append(c);
@@ -921,10 +1023,14 @@ function renderTree() {
       const short = shortName(f.name, n.name);
       if (am) {
         const c = box(am.checked.has(f.path), false, on => on ? am.checked.add(f.path) : am.checked.delete(f.path), 'Apply gating to ' + short);
-        c.disabled = f.path === am.src;
+        c.disabled = f.path === am.src || !eligible(f.path);
         r.append(c);
       }
       r.append(el('span', 'nm', short + (am && f.path === am.src ? '  (source)' : ''))); r.title = f.path; r.dataset.path = f.path;
+      if (pm && f.path !== am.src) {
+        const why = am.info ? am.info.get(f.path) : 'checking…';
+        if (why) { const w = el('span', 'why', why); r.append(w); r.title = f.path + '\nCannot apply: ' + why; }
+      }
       r.onclick = () => { if (am) { const c = r.querySelector('.ck'); if (!c.disabled) c.click(); } else setActive(f.path); };
       kids.append(r);
     });
@@ -937,6 +1043,17 @@ function renderTree() {
   if (am) {
     const k = am.checked.size, go = el('button', 'primary', 'Apply to ' + k + (k === 1 ? ' sample' : ' samples')), no = el('button', '', 'Cancel');
     go.disabled = !k;
+    if (pm) {
+      const d = derivedOf(am.src).find(o => o.name === am.name);
+      go.onclick = () => applyParam(d, [...am.checked]);
+      no.onclick = () => { applyMode = null; renderTree(); refresh(); };
+      const btns = el('div', 'abtns'); btns.append(no, go);
+      const clash = [...am.checked].filter(t => S.derived.some(o => o.sample === t && o.name === d.name && (o.expr !== d.expr || o.scale !== d.scale))).length;
+      bar.replaceChildren(el('div', '', 'Tick the samples or folders that should get ' + d.name + ' = ' + d.expr + '. Samples without the parameters it needs cannot be ticked.'
+        + (clash ? ' ' + clash + ' ticked ' + (clash === 1 ? 'sample has' : 'samples have') + ' a different ' + d.name + '; it will be replaced.' : '')), btns);
+      markGated();
+      return;
+    }
     go.onclick = async () => {
       go.disabled = true;
       const modes = await chooseModes(am.src, [...am.checked]);
@@ -1008,9 +1125,172 @@ function renderPops() {
   })(null, box);
   if (!gs.length) box.append(el('div', 'empty', 'No gates on this sample yet. Draw one on a plot, or apply gating from another sample.'));
 }
+/* ---------------- parameters panel ---------------- */
+let parsKey = '';
+function renderParsIfChanged() {
+  const s = samples.get(S.active);
+  const k = [S.active, s && s.state, s && s.params && s.params.length, JSON.stringify(derivedOf(S.active)), applyMode && applyMode.kind === 'param' ? applyMode.name : ''].join('|');
+  if (k !== parsKey) { parsKey = k; renderPars(); }
+}
+const refsOf = expr => [...expr.matchAll(/\[([^\]]*)\]/g)].map(m => m[1].trim());
+function renderPars() {
+  const box = $('#pars'), s = samples.get(S.active), okS = s && s.state === 'ok';
+  box.replaceChildren();
+  $('#addDerived').disabled = !okS;
+  if (!okS) { box.append(el('div', 'empty', 'Parameters of the active sample appear here.')); return; }
+  box.append(el('div', 'sub', 'Derived'));
+  const ds = derivedOf(S.active);
+  if (!ds.length) box.append(el('div', 'empty', 'None yet. Use + to make one, for example a ratio of two channels.'));
+  ds.forEach(d => {
+    const err = s.derr && s.derr.get(d.name), on = applyMode && applyMode.kind === 'param' && applyMode.name === d.name;
+    const r = el('div', 'trow prow derived' + (on ? ' sel' : ''));
+    const fx = el('span', 'fx' + (err ? ' err' : ''), err ? err : '= ' + d.expr);
+    const ap = el('button', 'ap', 'Apply…'), x = el('button', 'x', '×');
+    ap.title = 'Add ' + d.name + ' to other samples'; x.title = 'Delete this parameter';
+    ap.disabled = !!applyMode;
+    ap.onclick = e => { e.stopPropagation(); startApplyParam(d); };
+    x.onclick = e => { e.stopPropagation(); deleteDerived(d); };
+    r.onclick = () => derivDialog(d);
+    r.title = d.name + ' = ' + d.expr + ' (' + (d.scale === 'log' ? 'log' : 'linear') + ' scale). Click to edit.';
+    r.append(el('span', 'nm', d.name), fx, el('span', 'ct', d.scale), ap, x);
+    box.append(r);
+  });
+  box.append(el('div', 'sub', 'Measured'));
+  s.params.filter(q => !q.derived).forEach(q => {
+    const r = el('div', 'trow prow');
+    r.append(el('span', 'nm', q.name));
+    if (q.label) r.append(el('span', 'lab', q.label));
+    r.title = paramText(q);
+    box.append(r);
+  });
+}
+function nextDerivedName() {
+  const used = new Set(samples.get(S.active).params.map(q => q.name).concat(derivedOf(S.active).map(d => d.name)));
+  let n = 1;
+  while (used.has(n === 1 ? 'Ratio' : 'Ratio ' + n)) n++;
+  return n === 1 ? 'Ratio' : 'Ratio ' + n;
+}
+function renameParamRefs(path, from, to) {
+  S.gates.forEach(g => { if (g.sample === path) { if (g.x === from) g.x = to; if (g.y === from) g.y = to; } });
+  S.plots.forEach(p => { if (plotPath(p) === path) { if (p.x === from) p.x = to; if (p.y === from) p.y = to; } });
+  derivedOf(path).forEach(o => { o.expr = o.expr.replace(/\[([^\]]*)\]/g, (m, n) => n.trim() === from ? '[' + to + ']' : m); });
+}
+function deleteDerived(d) {
+  const gs = gatesOf(d.sample).filter(g => g.x === d.name || g.y === d.name).map(g => g.name);
+  const ds = derivedOf(d.sample).filter(o => o !== d && refsOf(o.expr).includes(d.name)).map(o => o.name);
+  if (gs.length || ds.length) {
+    note = 'Cannot delete ' + d.name + ': ' + [gs.length ? 'gate ' + gs.join(', ') : '', ds.length ? 'parameter ' + ds.join(', ') : ''].filter(Boolean).join(' and ')
+      + (gs.length + ds.length === 1 ? ' uses' : ' use') + ' it. Delete ' + (gs.length + ds.length === 1 ? 'that' : 'those') + ' first.';
+    refresh(); return;
+  }
+  S.derived = S.derived.filter(o => o !== d);
+  derivedChanged(d.sample, [d.name]);
+}
+function derivDialog(d) {
+  const s = samples.get(S.active);
+  if (!s || s.state !== 'ok' || applyMode) return;
+  const dlg = $('#derivDlg'), nm = $('#dName'), ex = $('#dExpr'), info = $('#dInfo'), ok = $('#dOk');
+  const mine = derivedOf(S.active), before = d ? mine.slice(0, mine.indexOf(d)).map(o => o.name) : mine.map(o => o.name);
+  // Only measured parameters and derived ones defined earlier can be used, so formulas never loop.
+  const avail = s.params.filter(q => !q.derived || before.includes(q.name));
+  let scale = d ? d.scale : 'lin', parsed = null;
+  $('#dTitle').textContent = d ? 'Edit ' + d.name : 'Add a derived parameter';
+  ok.textContent = d ? 'Save' : 'Add';
+  nm.value = d ? d.name : nextDerivedName(); ex.value = d ? d.expr : '';
+  const resolve = n => {
+    if (avail.some(q => q.name === n)) return n;
+    const lc = n.toLowerCase(), q = avail.find(q => q.label === n) || avail.find(q => q.name.toLowerCase() === lc || (q.label && q.label.toLowerCase() === lc));
+    return q ? q.name : null;
+  };
+  const fmt = v => isFinite(v) ? (+v.toPrecision(4)).toLocaleString() : 'none';
+  const check = () => {
+    parsed = null; info.className = '';
+    const name = nm.value.trim();
+    try {
+      if (!name) throw new Error('Enter a name.');
+      if (/[\[\]]/.test(name)) throw new Error('A name cannot contain [ or ].');
+      if ((s.params.some(q => q.name === name) || mine.some(o => o.name === name)) && !(d && name === d.name)) throw new Error('This sample already has a parameter called ' + name + '. Choose another name.');
+      const f = parseFormula(ex.value, resolve), col = evalFormula(f.rpn, s);
+      let bad = 0, nonpos = 0;
+      const fin = [], step = Math.max(1, Math.floor(s.n / 20000));
+      for (let i = 0; i < s.n; i++) { const v = col[i]; if (!isFinite(v)) { bad++; continue; } if (v <= 0) nonpos++; if (i % step === 0) fin.push(v); }
+      fin.sort((a, b) => a - b);
+      const q = t => fin.length ? fin[Math.min(fin.length - 1, Math.floor(t * fin.length))] : NaN;
+      let t = 'In ' + baseName(S.active) + ': median ' + fmt(q(0.5)) + ', middle 98% from ' + fmt(q(0.01)) + ' to ' + fmt(q(0.99)) + '.';
+      if (bad) t += ' ' + bad.toLocaleString() + ' events have no value (division by zero) and sit at the axis edge.';
+      if (scale === 'log' && nonpos) t += ' ' + nonpos.toLocaleString() + ' events are zero or negative and sit at the bottom of a log axis.';
+      info.textContent = t;
+      parsed = { name, expr: ex.value.replace(/\[([^\]]*)\]/g, (m, n) => '[' + resolve(n.trim()) + ']').replace(/\s+/g, ' ').trim() };
+    } catch (e) { info.className = 'err'; info.textContent = e.message; }
+    ok.disabled = !parsed;
+  };
+  const chips = $('#dParams'); chips.replaceChildren();
+  avail.forEach(q => {
+    const b = el('button', 'chip' + (q.derived ? ' dchip' : ''), q.label ? q.name + ' · ' + q.label : q.name); b.type = 'button';
+    b.title = 'Insert [' + q.name + ']';
+    b.onclick = () => {
+      const a = ex.selectionStart ?? ex.value.length, z = ex.selectionEnd ?? a, t = '[' + q.name + ']';
+      ex.value = ex.value.slice(0, a) + t + ex.value.slice(z); ex.focus(); ex.setSelectionRange(a + t.length, a + t.length); check();
+    };
+    chips.append(b);
+  });
+  const segb = [...dlg.querySelectorAll('#dScale button')];
+  const setS = v => { scale = v; segb.forEach(b => b.classList.toggle('on', b.dataset.s === v)); check(); };
+  segb.forEach(b => b.onclick = () => setS(b.dataset.s));
+  nm.oninput = ex.oninput = check;
+  nm.onkeydown = ex.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ok.click(); } };
+  ok.onclick = () => {
+    check(); if (!parsed) return;
+    if (d) {
+      const old = d.name;
+      Object.assign(d, { name: parsed.name, expr: parsed.expr, scale });
+      if (old !== d.name) renameParamRefs(d.sample, old, d.name);
+      derivedChanged(d.sample, [old, d.name]);
+    } else {
+      S.derived.push({ sample: S.active, name: parsed.name, expr: parsed.expr, scale });
+      derivedChanged(S.active, [parsed.name]);
+    }
+    dlg.close();
+  };
+  $('#dCancel').onclick = () => dlg.close();
+  setS(scale);
+  dlg.showModal(); ex.focus();
+}
+$('#addDerived').onclick = () => derivDialog(null);
+async function startApplyParam(d) {
+  if (applyMode) return;
+  const refs = refsOf(d.expr), am = { kind: 'param', src: d.sample, name: d.name, checked: new Set(), info: null };
+  applyMode = am;
+  renderTree(); refresh();
+  const info = new Map();
+  await Promise.all(fileOrder.filter(p => p !== d.sample).map(async p => {
+    let names;
+    try {
+      const s = samples.get(p);
+      names = s && s.state === 'ok' ? s.params.slice(0, s.nBase).map(q => q.name)
+        : (await (await api('/api/params?path=' + encodeURIComponent(p))).json()).names;
+    } catch (e) { info.set(p, 'could not read the file'); return; }
+    const have = new Set(names.concat(derivedOf(p).filter(o => o.name !== d.name).map(o => o.name)));
+    const miss = refs.filter(r => !have.has(r));
+    info.set(p, names.includes(d.name) ? 'already measures ' + d.name : miss.length ? 'no ' + miss.join(', ') : '');
+  }));
+  if (applyMode === am) { am.info = info; renderTree(); }
+}
+function applyParam(d, targets) {
+  let replaced = 0;
+  for (const t of targets) {
+    const o = S.derived.find(o => o.sample === t && o.name === d.name);
+    if (o) { if (o.expr !== d.expr || o.scale !== d.scale) replaced++; Object.assign(o, { expr: d.expr, scale: d.scale }); }
+    else S.derived.push({ sample: t, name: d.name, expr: d.expr, scale: d.scale });
+    syncDerived(samples.get(t));
+  }
+  applyMode = null;
+  note = d.name + ' added to ' + targets.length + (targets.length === 1 ? ' sample' : ' samples') + (replaced ? ' (' + replaced + ' had a different formula, now replaced).' : '.');
+  renderTree(); headers(); refresh(true); save();
+}
 $('#applyBtn').onclick = () => {
   if (!S.active || !gatesOf(S.active).length) return;
-  applyMode = { src: S.active, checked: new Set() };
+  applyMode = { kind: 'gates', src: S.active, checked: new Set() };
   renderTree(); renderPops();
 };
 function status() {
@@ -1018,6 +1298,265 @@ function status() {
   const s = samples.get(S.active);
   $('#status').textContent = !S.active ? '' : baseName(S.active) + (s && s.state === 'ok' ? '  ·  ' + s.n.toLocaleString() + ' events' : '');
 }
+
+/* ---------------- kinetics ---------------- */
+// Calcium-flux style summary per sample: median of a parameter in time bins, divided by a
+// baseline median R0, and single-number statistics from that curve. Settings live in S.kin.
+const KIN0 = { param: null, pop: null, folder: null, filter: null, bin: 5, base: null, b0: 0, b1: 30, s0: null, s1: null, resp: 'p95' };
+const MINBIN = 10;  // a time bin needs this many events to get a median
+let view = 'plots', kinT = 0, kinRows = [];
+const kinHidden = new Set();  // sample paths whose curve is hidden in the chart (click a row to toggle)
+// Defaults adapt to the folder: _kinetics/_baseline pairs -> paired baseline and a "kinetics"
+// name filter; otherwise one file per sample -> baseline from a time window at the start.
+function kcfg() {
+  const c = Object.assign({}, KIN0, S.kin);
+  if (!c.folder || !S.folders.some(f => f.path === c.folder)) c.folder = S.active && fileInfo.has(S.active) ? fileInfo.get(S.active).root : S.folders[0] && S.folders[0].path;
+  const inF = fileOrder.filter(p => fileInfo.get(p).root === c.folder), paired = inF.some(p => pairOf(p));
+  if (S.kin.filter == null) c.filter = paired ? 'kinetics' : '';
+  if (S.kin.base == null) c.base = paired ? 'pair' : 'window';
+  if (!c.param) { const s = samples.get(S.active), d = s && s.params && s.params.find(q => q.derived); c.param = d ? d.name : null; }
+  return c;
+}
+const medianOf = a => { if (!a.length) return NaN; const b = Float64Array.from(a).sort(), k = b.length >> 1; return b.length % 2 ? b[k] : (b[k - 1] + b[k]) / 2; };
+// The _baseline file paired with a _kinetics file: same folder, "kinetics" -> "baseline" in the name.
+function pairOf(path) {
+  const i = path.lastIndexOf('/'), f = path.slice(i + 1);
+  if (!/kinetics/i.test(f)) return null;
+  const b = path.slice(0, i + 1) + f.replace(/kinetics/i, m => m === 'KINETICS' ? 'BASELINE' : m[0] === 'K' ? 'Baseline' : 'baseline');
+  return fileInfo.has(b) ? b : null;
+}
+// Mask of population id on sample s using the gates that belong to another file (path).
+function maskUsing(s, path, id) {
+  if (id == null) return null;
+  if (path === s.path) return maskFor(s, id);
+  const g = gate(path, id);
+  if (!g) return undefined;
+  const par = maskUsing(s, path, g.parent);
+  return par === undefined ? undefined : computeMask(s, g, par);
+}
+// A parameter's values on s; a derived parameter s lacks is computed from defPath's formula.
+function colFor(s, name, defPath) {
+  const i = s.pidx.get(name);
+  if (i != null) return s.cols[i];
+  const d = derivedOf(defPath).find(o => o.name === name);
+  if (!d) return null;
+  try { return evalFormula(parseFormula(d.expr, n => s.pidx.has(n) ? n : null).rpn, s); } catch (e) { return null; }
+}
+function kinFiles(c) {
+  const f = (c.filter || '').trim().toLowerCase();
+  return fileOrder.filter(p => fileInfo.get(p).root === c.folder && (!f || baseName(p).toLowerCase().includes(f)));
+}
+function kinRow(path, c) {
+  const s = samples.get(path), row = { path, name: baseName(path) };
+  const fail = why => Object.assign(row, { why });
+  if (!s || s.state === 'loading') return fail('loading…');
+  if (s.state !== 'ok') return fail('could not read the file');
+  const pi = s.pidx.get(c.param), ti = s.pidx.get('Time');
+  if (pi == null) return fail('no parameter ' + c.param + (S.derived.some(d => d.name === c.param) ? ' (apply it from the Parameters panel)' : ''));
+  if (ti == null) return fail('no Time parameter');
+  if (c.pop && !gate(path, c.pop)) return fail('population not gated here');
+  const m = maskFor(s, c.pop), R = s.cols[pi], TT = s.cols[ti], step = parseFloat(s.kv['$TIMESTEP']) || 1;
+  const t = [], r = [];
+  for (let i = 0; i < s.n; i++) if ((!m || m[i]) && isFinite(R[i])) { t.push(TT[i] * step); r.push(R[i]); }
+  row.n = r.length;
+  if (!r.length) return fail('no events in the population');
+  let tmin = Infinity, tmax = -Infinity;
+  for (const v of t) { if (v < tmin) tmin = v; if (v > tmax) tmax = v; }
+  // Baseline values
+  let base = [];
+  if (c.base === 'pair') {
+    const bp = pairOf(path);
+    if (!bp) return fail('no matching _baseline file in this folder');
+    const bs = samples.get(bp);
+    if (!bs || bs.state === 'loading') return fail('loading baseline…');
+    if (bs.state !== 'ok') return fail('could not read the baseline file');
+    const bm = gate(bp, c.pop) ? maskFor(bs, c.pop) : maskUsing(bs, path, c.pop);
+    if (c.pop && !gate(bp, c.pop)) row.baseNote = 'baseline file gated with this file\'s gates';
+    const bc = colFor(bs, c.param, path);
+    if (!bc) return fail('the baseline file lacks the inputs of ' + c.param);
+    for (let i = 0; i < bs.n; i++) if ((!bm || bm[i]) && isFinite(bc[i])) base.push(bc[i]);
+    row.base = baseName(bp);
+  } else {
+    for (let i = 0; i < r.length; i++) if (t[i] >= c.b0 && t[i] <= c.b1) base.push(r[i]);
+    row.base = c.b0 + '–' + c.b1 + ' s';
+  }
+  if (base.length < 20) return fail('only ' + base.length + ' baseline events (need 20)');
+  const bsort = Float64Array.from(base).sort(), R0 = medianOf(bsort);
+  // Responder threshold: a percentile of the baseline ('p95') or a multiple of R0 ('f2').
+  const rv = parseFloat(String(c.resp).slice(1)) || 95;
+  const thr = String(c.resp)[0] === 'f' ? R0 * rv : bsort[Math.min(bsort.length - 1, Math.floor(rv / 100 * bsort.length))];
+  if (!(R0 > 0)) return fail('baseline median is ' + R0 + '; fold change needs a positive baseline');
+  // Binned median curve, as fold over R0
+  const bin = Math.max(0.01, +c.bin || 5), nb = Math.max(1, Math.ceil((tmax - tmin) / bin) || 1), bins = Array.from({ length: nb }, () => []);
+  for (let i = 0; i < r.length; i++) bins[Math.min(nb - 1, Math.floor((t[i] - tmin) / bin))].push(r[i]);
+  const cx = bins.map((_, i) => tmin + (i + .5) * bin), fy = bins.map(b => b.length >= MINBIN ? medianOf(b) / R0 : NaN);
+  // Analysis window: default from the end of the baseline window (window mode) or the start, to the end.
+  const s0 = c.s0 != null && c.s0 !== '' ? +c.s0 : c.base === 'window' ? +c.b1 : tmin, s1 = c.s1 != null && c.s1 !== '' ? +c.s1 : tmax;
+  const win = [];
+  for (let i = 0; i < r.length; i++) if (t[i] >= s0 && t[i] <= s1) win.push(r[i]);
+  if (!win.length) return fail('no events between ' + s0 + ' and ' + s1 + ' s');
+  // Peak of a 3-bin moving average, so a single noisy bin does not set it.
+  let pk = -Infinity, pkAt = NaN, auc = 0;
+  for (let i = 0; i < nb; i++) {
+    if (!(cx[i] >= s0 && cx[i] <= s1) || !isFinite(fy[i])) continue;
+    auc += (fy[i] - 1) * bin;
+    let a = 0, k = 0;
+    for (let j = i - 1; j <= i + 1; j++) if (j >= 0 && j < nb && isFinite(fy[j])) { a += fy[j]; k++; }
+    if (a / k > pk) { pk = a / k; pkAt = cx[i]; }
+  }
+  let above = 0;
+  for (const v of win) if (v > thr) above++;
+  return Object.assign(row, {
+    R0, thr, thrFold: thr / R0, nw: win.length, s0, s1, curve: { cx, fy },
+    peak: pk * R0, fold: pk, ttp: pkAt - s0, mfold: medianOf(win) / R0, auc, resp: 100 * above / win.length,
+  });
+}
+function scheduleKin() { clearTimeout(kinT); kinT = setTimeout(runKin, 150); }
+let kinFormKey = '';
+function runKin() {
+  // Rebuild the settings row when what it lists changes (active sample, its gates and parameters), unless you are typing in it.
+  const sa = samples.get(S.active), fk = [S.active, sa && sa.state, sa && sa.params && sa.params.map(q => q.name).join(), gatesOf(S.active).map(g => g.id + g.name).join(), S.folders.length].join('|');
+  if (fk !== kinFormKey && !$('#kinForm').contains(document.activeElement)) { kinFormKey = fk; kinForm(); }
+  const c = kcfg();
+  const files = c.folder ? kinFiles(c) : [];
+  files.forEach(f => { sampleOf(f); if (c.base === 'pair') { const b = pairOf(f); if (b) sampleOf(b); } });
+  kinRows = c.param ? files.map(f => kinRow(f, c)) : [];
+  renderKin(c, files);
+}
+function setView(v) {
+  view = v;
+  $('#gridWrap').hidden = v !== 'plots'; $('#kinView').hidden = v !== 'kin';
+  document.querySelectorAll('#views button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
+  if (v === 'kin') { kinFormKey = ''; runKin(); }
+}
+function kinForm() {
+  const c = kcfg(), box = $('#kinForm'), s = samples.get(S.active);
+  box.replaceChildren();
+  const put = (k, v) => { S.kin[k] = v; save(); scheduleKin(); };
+  const field = (label, ...nodes) => { const l = el('label', 'kf'); l.append(el('span', '', label), ...nodes); box.append(l); return l; };
+  const num = (k, w, ph) => { const i = el('input'); i.type = 'number'; i.step = 'any'; i.style.width = w + 'px'; i.value = c[k] ?? ''; if (ph) i.placeholder = ph; i.onchange = () => put(k, i.value === '' ? null : +i.value); return i; };
+  // Parameter: derived ones of the active sample first, then measured.
+  const ps = el('select'), names = new Set();
+  if (s && s.state === 'ok') {
+    const gd = el('optgroup'); gd.label = 'Derived'; const gm = el('optgroup'); gm.label = 'Measured';
+    s.params.forEach(q => { (q.derived ? gd : gm).append(new Option(q.derived ? q.name : paramText(q), q.name)); names.add(q.name); });
+    if (gd.children.length) ps.append(gd); ps.append(gm);
+  }
+  if (c.param && !names.has(c.param)) ps.prepend(new Option(c.param, c.param));
+  if (!c.param) ps.prepend(new Option('Choose a parameter', ''));
+  ps.value = c.param || ''; ps.onchange = () => put('param', ps.value || null);
+  field('Parameter', ps);
+  const pp = el('select');
+  pp.append(new Option('All Events', ''));
+  if (S.active) (function walk(par, d) { gatesOf(S.active).filter(g => (g.parent || null) === par).forEach(g => { pp.append(new Option('  '.repeat(d) + g.name, g.id)); walk(g.id, d + 1); }); })(null, 0);
+  if (c.pop && !gate(S.active, c.pop)) pp.append(new Option('(gate ' + c.pop + ')', c.pop));
+  pp.value = c.pop || ''; pp.onchange = () => put('pop', pp.value || null);
+  pp.title = 'Matched in each sample by gate, as Apply gating copies them';
+  field('Population', pp);
+  const fs = el('select');
+  S.folders.forEach(f => fs.append(new Option(f.tree.name, f.path)));
+  fs.value = c.folder || ''; fs.onchange = () => { S.kin.filter = null; S.kin.base = null; put('folder', fs.value); kinForm(); };
+  const ft = el('input'); ft.value = c.filter || ''; ft.placeholder = 'any'; ft.style.width = '90px'; ft.oninput = () => put('filter', ft.value);
+  field('Samples in', fs, el('span', 'kx', 'with names containing'), ft);
+  const bm = el('select');
+  bm.append(new Option('Paired _baseline file', 'pair'), new Option('Time window in the same file', 'window'));
+  bm.value = c.base; bm.onchange = () => { put('base', bm.value); kinForm(); };
+  const bw = el('span', 'kx'); bw.append(num('b0', 60), el('span', '', 'to'), num('b1', 60), el('span', '', 's'));
+  bw.hidden = c.base !== 'window';
+  field('Baseline (R0)', bm, bw);
+  field('Analysis window', num('s0', 60, 'auto'), el('span', 'kx', 'to'), num('s1', 60, 'end'), el('span', 'kx', 's')).title =
+    'Where peak, AUC, median and responders are measured. Empty start means the end of the baseline window (or the start of the file with a paired baseline); empty end means the end of the file.';
+  const pc = el('select');
+  [90, 95, 99].forEach(v => pc.append(new Option(v + 'th percentile of baseline', 'p' + v)));
+  [1.5, 2, 3].forEach(v => pc.append(new Option(v + ' × R0', 'f' + v)));
+  pc.value = c.resp; pc.onchange = () => put('resp', pc.value);
+  field('Bin', num('bin', 50), el('span', 'kx', 's'));
+  field('Responder above', pc);
+  const ex = el('button', '', 'Export CSV'); ex.type = 'button'; ex.onclick = exportKin;
+  box.append(ex);
+}
+const KCOLS = [
+  ['n', 'Events', 'Events in the population with a value'],
+  ['R0', 'R0', 'Median of the baseline'],
+  ['peak', 'Peak', 'Highest 3-bin moving average of the binned median, in the analysis window'],
+  ['fold', 'Peak / R0', 'Peak divided by R0'],
+  ['ttp', 'Time to peak (s)', 'From the start of the analysis window'],
+  ['mfold', 'Median / R0', 'Median of all events in the analysis window, divided by R0'],
+  ['auc', 'AUC', 'Area of (binned median / R0 − 1) over the analysis window, in fold × seconds'],
+  ['thrFold', 'Threshold / R0', 'The responder threshold as a multiple of R0'],
+  ['resp', '% responders', 'Events in the analysis window above the responder threshold'],
+];
+const kfmt = (k, v) => !isFinite(v) ? '–' : k === 'n' ? v.toLocaleString() : k === 'ttp' ? v.toFixed(0) : k === 'resp' ? v.toFixed(1) : k === 'auc' ? v.toFixed(1) : (+v.toPrecision(3)).toString();
+function renderKin(c, files) {
+  const tbl = $('#kinTable'), note = $('#kinNote');
+  tbl.replaceChildren();
+  if (!c.param) { note.textContent = 'Choose a parameter. A derived ratio, made in the Parameters panel, is the usual choice.'; drawKin([]); return; }
+  if (!files.length) { note.textContent = 'No samples in this folder match "' + (c.filter || '') + '".'; drawKin([]); return; }
+  const ok = kinRows.filter(r => !r.why);
+  note.textContent = 'Median ' + c.param + ' in ' + (+c.bin || 5) + ' s bins, divided by R0 (' + (c.base === 'pair' ? 'median of the paired _baseline file' : 'median between ' + c.b0 + ' and ' + c.b1 + ' s') + '). '
+    + (String(c.resp)[0] === 'f' ? 'Responders are events above ' + c.resp.slice(1) + ' × R0.'
+      : 'Responders are events above the ' + c.resp.slice(1) + 'th percentile of the baseline, so about ' + (100 - +c.resp.slice(1)) + '% is the level with no response.'
+        + (ok.some(r => r.thrFold > 3) ? ' In some samples that threshold is over 3 × R0, which usually means debris or dead cells in the baseline: gate the population or use a threshold relative to R0.' : ''));
+  const hr = el('tr'); hr.append(el('th', '', ''), el('th', '', 'Sample'));
+  KCOLS.forEach(([, h, tip]) => { const th = el('th', 'n', h); th.title = tip; hr.append(th); });
+  const th = el('thead'); th.append(hr); tbl.append(th);
+  const tb = el('tbody');
+  kinRows.forEach(r => {
+    const tr = el('tr' , kinHidden.has(r.path) ? 'off' : ''), sw = el('span', 'sw');
+    if (!r.why) { tr.classList.add('click'); tr.title = 'Click to hide or show this curve'; tr.onclick = () => { kinHidden.has(r.path) ? kinHidden.delete(r.path) : kinHidden.add(r.path); renderKin(c, files); }; }
+    if (!r.why) { r.color = COLORS[ok.indexOf(r) % COLORS.length]; sw.style.background = r.color; }
+    const td0 = el('td'); td0.append(sw);
+    const nm = el('td', 'kname', r.name); nm.title = r.path + (r.base ? '\nBaseline: ' + r.base : '') + (r.baseNote ? ' (' + r.baseNote + ')' : '');
+    tr.append(td0, nm);
+    if (r.why) { const td = el('td', 'why', r.why); td.colSpan = KCOLS.length; tr.append(td); }
+    else KCOLS.forEach(([k]) => tr.append(el('td', 'n', kfmt(k, r[k]))));
+    tb.append(tr);
+  });
+  tbl.append(tb);
+  drawKin(ok.filter(r => !kinHidden.has(r.path)), c);
+}
+function drawKin(rows, c) {
+  const cv = $('#kinChart'), wrap = cv.parentElement, dpr = window.devicePixelRatio || 1;
+  const W = Math.max(300, wrap.clientWidth - 2), H = 260, L = 52, R = 14, Tp = 10, B = 34;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  if (!rows.length) return;
+  let x0 = Infinity, x1 = -Infinity, y0 = 1, y1 = 1;
+  rows.forEach(r => r.curve.cx.forEach((x, i) => { const y = r.curve.fy[i]; if (!isFinite(y)) return; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }));
+  if (!(x1 > x0)) x1 = x0 + 1;
+  const pad = (y1 - y0) * 0.08 || 0.05; y0 -= pad; y1 += pad;
+  const px = x => L + (x - x0) / (x1 - x0) * (W - L - R), py = y => Tp + (1 - (y - y0) / (y1 - y0)) * (H - Tp - B);
+  // analysis window and baseline window
+  const s0 = rows[0].s0, s1 = rows[0].s1;
+  ctx.fillStyle = 'rgba(11,107,203,.06)'; ctx.fillRect(px(Math.max(s0, x0)), Tp, px(Math.min(s1, x1)) - px(Math.max(s0, x0)), H - Tp - B);
+  if (c.base === 'window') { ctx.fillStyle = 'rgba(0,0,0,.06)'; ctx.fillRect(px(Math.max(c.b0, x0)), Tp, Math.max(0, px(Math.min(c.b1, x1)) - px(Math.max(c.b0, x0))), H - Tp - B); }
+  ctx.strokeStyle = '#9aa5b1'; ctx.lineWidth = 1; ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#66727f';
+  ctx.beginPath(); ctx.moveTo(L, Tp); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
+  ticks('lin', x0, x1).major.forEach(t => { const x = px(t.u); ctx.beginPath(); ctx.moveTo(x, H - B); ctx.lineTo(x, H - B + 4); ctx.stroke(); ctx.textAlign = 'center'; ctx.fillText(t.t, x, H - B + 15); });
+  ticks('lin', y0, y1).major.forEach(t => { const y = py(t.u); ctx.beginPath(); ctx.moveTo(L - 4, y); ctx.lineTo(L, y); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(t.t, L - 6, y + 4); });
+  ctx.textAlign = 'center'; ctx.fillText('Time (s)', L + (W - L - R) / 2, H - 4);
+  ctx.save(); ctx.translate(12, Tp + (H - Tp - B) / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(c.param + ' / R0', 0, 0); ctx.restore();
+  ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(L, py(1)); ctx.lineTo(W - R, py(1)); ctx.stroke(); ctx.setLineDash([]);
+  rows.forEach(r => {
+    ctx.strokeStyle = r.color; ctx.lineWidth = 1.5; ctx.beginPath();
+    let on = false;
+    r.curve.cx.forEach((x, i) => { const y = r.curve.fy[i]; if (!isFinite(y)) { on = false; return; } on ? ctx.lineTo(px(x), py(y)) : ctx.moveTo(px(x), py(y)); on = true; });
+    ctx.stroke();
+  });
+}
+function exportKin() {
+  const c = kcfg(), q = v => /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  const pop = c.pop ? (gate(S.active, c.pop) || {}).name || c.pop : 'All Events';
+  const lines = ['# FlowGrid kinetics: parameter ' + c.param + '; population ' + pop + '; baseline ' + (c.base === 'pair' ? 'paired _baseline file' : c.b0 + '-' + c.b1 + ' s') + '; bin ' + c.bin + ' s; responder threshold ' + (String(c.resp)[0] === 'f' ? c.resp.slice(1) + ' x R0' : c.resp.slice(1) + 'th percentile of baseline'),
+    ['sample', 'file', 'baseline', ...KCOLS.map(k => k[1]), 'note'].map(q).join(',')];
+  kinRows.forEach(r => lines.push([r.name, r.path, r.base || '', ...KCOLS.map(([k]) => r.why || !isFinite(r[k]) ? '' : String(r[k])), r.why || r.baseNote || ''].map(q).join(',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\n') + '\n'], { type: 'text/csv' }));
+  a.download = 'flowgrid-kinetics-' + (c.param || 'param').replace(/[^\w.-]+/g, '_') + '.csv';
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+document.querySelectorAll('#views button').forEach(b => b.onclick = () => setView(b.dataset.view));
+window.addEventListener('resize', () => { if (view === 'kin') scheduleKin(); });
 
 /* ---------------- folder dialog ---------------- */
 async function browse(path) {
@@ -1065,7 +1604,7 @@ function save() {
   $('#saved').textContent = '';
   saveT = setTimeout(async () => {
     const body = JSON.stringify({
-      v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates,
+      v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin,
       nextPlot: S.nextPlot, nextGate: S.nextGate,
       plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
     });
@@ -1079,7 +1618,7 @@ async function init() {
   for (const path of w.folders || []) {
     try { const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json(); S.folders.push({ path: tree.path, tree }); } catch (e) {}
   }
-  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
+  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.derived = w.derived || []; S.kin = w.kin || {}; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
   renderTree();
   S.active = w.active && fileInfo.has(w.active) ? w.active : null;
   // Workspaces saved before gates were per-file: those gates applied to everything, so give each file a copy.

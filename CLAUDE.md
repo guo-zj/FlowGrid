@@ -57,6 +57,8 @@ FlowGrid's first default port was 8765 and clashed with BCR_constructor; that is
 
 ## Test data
 
+The user's own data (2026-12-14): `~/Documents/flow/20261209_BCR` (6 files, 15 parameters, no calcium channels) and `~/Documents/flow/20261208/20261208_newBCells-20261209T010109Z-1-001/20261208_newBCells` (14 LSRFortessa files, big-endian float, `$TIMESTEP` 0.01, Indo-1 style ratio `DAPI-A` "Bound" / `BUV496-A` "Unbound", one file per sample, stimulus after about 30 s, `_ION` = ionomycin control). On the latter, Kinetics with All Events, 0–30 s baseline: peaks 1.1–2.5 × R0, ionomycin 11.7 ×; app numbers were checked against numpy. Treat these folders as read-only too.
+
 `~/flow/260710_RAMOS_AD/` (15 files) and `~/flow/260710_RAMOS_test_ZG/` (10 files plus a `concatenated/` subfolder), plus a FlowJo workspace `~/flow/10-Jul-2026.wsp` and a zip. Read-only as far as this project is concerned.
 
 The files are Attune CytPix exports: FCS3.1, `$DATATYPE` F (32-bit float), little-endian, 21 parameters (`Event`, `Time`, `FSC-A`, `SSC-A`, `BL1-A`…`VL1-A`, `FSC-H`, `FSC-W`, `ImageFlag`), 900 to 44,000 events, data starting at byte 8192. Some parameters have a stain label in `$PnS` (for example `VL3-A` = "FuraRed bound-A", `BL3-A` = "FuraRed unbound-A", `YL2-A` = "DCM-7-AAD-A"). Files come in `_baseline` / `_kinetics` pairs: these are calcium-flux style time courses, so Time on the x axis matters to this user. `$SPILLOVER` is present for 13 channels. SSC-A really is small in these files (median near 400, plot range to about 3K); that is the data, not a parsing bug.
@@ -69,6 +71,7 @@ No build step, no dependencies, no CDN. Keep it that way unless the user agrees 
   - `GET /api/ls?path=` directory listing for the folder dialog (`dirs`, `nfcs`, `parent`).
   - `GET /api/scan?path=` recursive tree of a folder, keeping only branches containing `.fcs` (depth 6, 5000-file cap).
   - `GET /api/fcs?path=` raw bytes of one `.fcs` file. Refuses anything not ending in `.fcs`.
+  - `GET /api/params?path=` the `$PnN` names from a file's TEXT segment only (`fcs_params`), used to check which samples a derived parameter can be applied to without loading their data.
   - `GET` / `PUT /api/workspace` the saved workspace JSON.
   - Static files from `static/`.
   - Binds 127.0.0.1 by default. There is no authentication; with `--host 0.0.0.0` anyone on the network can list directories and read `.fcs` files. If the user wants network access, add a key like cif_viewer has.
@@ -92,6 +95,7 @@ Persisted state `S`:
   - `parent` is a gate id in the same sample, or `null`.
   - `type` is `polygon | rect | ellipse | range` (range = 1-D gate on a histogram).
   - Geometry `g` is stored **in the gate's own scale units** (`xs`, `ys` at the time it was drawn): polygon `{pts:[[x,y]…]}`, rect `{x0,y0,x1,y1}`, ellipse `{cx,cy,rx,ry}` (axis-aligned), range `{x0,x1}`. Membership is always tested in the gate's own scale, so changing a plot's axis scale never changes counts; the outline is re-projected for drawing (`outlinePx` subdivides edges when scales differ).
+- `derived`: `{sample, name, expr, scale}`. Like gates, each belongs to one file. `expr` is stored with `[$PnN]` references (labels typed in the dialog are rewritten on save); `scale` is `'lin' | 'log'`, the default axis scale for it. Order matters: a derived parameter may only reference measured ones and derived ones earlier in its sample's list, so there are no cycles.
 - `nextPlot`, `nextGate`: id counters. Workspace format version is `v: 2`; `init()` migrates v1 (gates without `sample`) by giving every file in the tree a copy.
 
 Runtime only:
@@ -101,9 +105,10 @@ Runtime only:
 
 ## Code map (`app.js`, top to bottom)
 
-- Scales: `T` (forward) and `INV`. Log floors at 1 so non-positive events sit on the axis edge where a gate can still include them. Biex is `asinh(v/150)/ln10`, not true logicle.
+- Scales: `T` (forward) and `INV`; `fwd(s, pi, sc)` picks the forward function per parameter, because derived parameters use `DLOG` (log floored at 1e-6, so ratios below 1 show). Log otherwise floors at 1 so non-positive events sit on the axis edge where a gate can still include them. Biex is `asinh(v/150)/ln10`, not true logicle.
 - `parseFCS`: handles F, D and I data types, both byte orders, doubled-delimiter escapes, `$PnE` log amplification for integer data. Only the Attune float files have been tested.
-- `sampleOf` (lazy fetch + parse), `tcol`, `autoRange`.
+- `sampleOf` (lazy fetch + parse, then `syncDerived`), `tcol`, `autoRange` (ignores non-finite values).
+- Derived parameters: `parseFormula` (tokens, recursive descent to RPN, plain-language errors), `evalFormula` (column-wise on Float32Array), `syncDerived(s)` (truncates a loaded sample to its `nBase` measured parameters, appends derived columns, rebuilds `pidx`, clears `tc`/masks/counts, records per-parameter errors in `s.derr`), `derivedChanged(path, names)`.
 - Gates: `gatesOf`, `gate`, `descendants`, `invalidate`, `maskFor`, `countOf`, `computeMask`, `shownGates(plot)` (gates of the plot's sample whose parent is the plot's population and whose parameters match the plot's axes in the same order).
 - Coordinates: `u2p` / `p2u` (plot scale units ↔ canvas px), `g2p` / `p2g` (gate units ↔ px, converting scale when they differ), `defPts` / `setDef` (points that define a gate, used for moving), `handles` / `setHandle` (resize handles).
 - `gateChanged`, `deleteGate`, `mergePlan`, `applyGating(src, modes)`, `chooseModes`, `askMode` (the `#applyDlg` dialog).
@@ -112,7 +117,8 @@ Runtime only:
 - Plot DOM: `makePlot`, `geom`, `axisButtons`, `findSpot`, `addPlot`, `defaultPlots`, `headers` (rebuilds every plot's sample and population menus; call it whenever gates, folders, the active sample or a plot's sample change).
 - `axisPopover`: parameter list, Linear/Log/Biex, range, Auto.
 - Pointer handling on the overlay canvas: `onDown`, `onMove`, `onUp`, `onDbl`, `hitGate`, `finishPolygon`, `newGate`, `commitGate`, `rename`, `setTool`.
-- Side panels: `renderTree` (also builds `fileOrder` / `fileInfo` and the Apply gating checkbox mode), `setActive`, `addFolder`, `removeFolder`, `renderPops`, `markGated`.
+- Side panels: `renderTree` (also builds `fileOrder` / `fileInfo` and the checkbox mode; `applyMode.kind` is `'gates'` or `'param'`, and in param mode `applyMode.info` maps each file to `''` if eligible or the reason it is not), `setActive`, `addFolder`, `removeFolder`, `renderPops`, `markGated`; Parameters panel `renderPars` (rebuilt only when its inputs change, via `renderParsIfChanged`), `derivDialog`, `deleteDerived` (refuses while gates or other derived parameters use it), `renameParamRefs`, `startApplyParam` (fetches `/api/params` for unloaded files), `applyParam`.
+- Kinetics view (`view` is `'plots'` or `'kin'`; `setView` swaps `#gridWrap` and `#kinView`): settings in `S.kin` (saved; `kcfg()` fills defaults that adapt to the folder), `pairOf` (_kinetics -> _baseline in the same folder), `maskUsing` (a population of one file's gates applied to another file, used when the baseline file has no gates), `colFor` (computes a derived parameter on a file that lacks it, from the kinetics file's formula), `kinRow` (all statistics for one sample; returns `{why}` when it cannot), `runKin` (debounced via `scheduleKin`, called from `refresh` while the view is open, so sample loads and gate edits recompute it), `kinForm`, `renderKin`, `drawKin`, `exportKin` (CSV with a UTF-8 BOM). `computeMask(s, g, par)` takes an optional parent mask for `maskUsing`.
 - Folder dialog (`browse`), toolbar, keyboard shortcuts (V/P/R/E tools, Esc, Delete, Up/Down to step through samples), `save` (debounced 500 ms), `init`.
 
 ## Behaviours worth knowing before you change them
@@ -130,8 +136,8 @@ Runtime only:
 
 Offered to the user, not yet requested. The first two were suggested as most useful for their kinetics files; they had not chosen when the handoff happened.
 
-1. Derived ratio parameter (for example FuraRed bound / unbound) plotted against Time.
-2. Statistics: median / MFI per population, and a table across all samples with CSV export.
+1. ~~Derived ratio parameter~~ done 2026-12-14 (Parameters panel). Possible follow-ups: functions such as log/sqrt in formulas, applying a parameter together with the derived ones it depends on, warning when Apply gating copies gates on a derived parameter a target lacks.
+2. Statistics: the Kinetics view (2026-12-14) covers median-over-time statistics with CSV export. Still open: a general per-population statistics table (count, % parent, median / MFI of any parameter) across samples.
 3. Compensation from `$SPILLOVER`.
 4. Rotatable ellipses; quadrant gates.
 5. Overlaying several samples in one histogram.

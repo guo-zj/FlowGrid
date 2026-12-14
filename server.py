@@ -75,6 +75,35 @@ def scan(path, depth=0, budget=None):
     return node
 
 
+def fcs_params(path):
+    """Parameter names ($PnN) from an FCS file's TEXT segment, without reading the data."""
+    with open(path, "rb") as f:
+        head = f.read(58)
+        if head[:3] != b"FCS":
+            raise ValueError("Not an FCS file: " + path)
+        ts, te = int(head[10:18]), int(head[18:26])
+        f.seek(ts)
+        text = f.read(te - ts + 1).decode("latin-1")
+    d, toks, cur, i = text[0], [], "", 1
+    while i < len(text):
+        c = text[i]
+        if c == d:
+            if i + 1 < len(text) and text[i + 1] == d:
+                cur += c
+                i += 2
+                continue
+            toks.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    if cur:
+        toks.append(cur)
+    kv = {toks[j].strip().upper(): toks[j + 1].strip() for j in range(0, len(toks) - 1, 2)}
+    n = int(kv.get("$PAR", "0"))
+    return [kv.get("$P%dN" % k, "P%d" % k) for k in range(1, n + 1)]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -112,6 +141,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(404, "Not an .fcs file: " + path)
                 with open(path, "rb") as f:
                     return self.send_bytes(f.read(), "application/octet-stream")
+            if u.path == "/api/params":
+                path = norm(q.get("path"))
+                if not is_fcs(path) or not os.path.isfile(path):
+                    return self.fail(404, "Not an .fcs file: " + path)
+                return self.send_json({"names": fcs_params(path)})
             if u.path == "/api/workspace":
                 if os.path.isfile(WORKSPACE):
                     with open(WORKSPACE, "rb") as f:

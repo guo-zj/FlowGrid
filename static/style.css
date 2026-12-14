@@ -110,3 +110,54 @@ button:disabled { opacity: .5; cursor: default; }
 #applyDlg .mute { color: var(--mute); font-size: 12px; }
 #aRestRow { display: flex; gap: 6px; align-items: center; font-size: 12px; }
 #aRestRow[hidden] { display: none; }
+#expSec { flex: 3; } #popSec { flex: 2; } #parSec { flex: 2; border-top: 1px solid var(--line); }
+#pars { overflow: auto; flex: 1; padding: 0 4px 8px; }
+#pars .sub { font-size: 11px; color: var(--mute); padding: 6px 4px 2px; font-weight: 600; }
+.prow { cursor: default; }
+.prow .nm { flex: 0 1 auto; }
+.prow .lab { color: var(--mute); font-size: 12px; overflow: hidden; text-overflow: ellipsis; flex: 1; text-align: right; }
+.prow.derived { cursor: pointer; }
+.prow .fx { color: var(--mute); font-size: 11px; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.prow .fx.err { color: #c0271d; font-family: inherit; }
+.prow .ap { font-size: 11px; padding: 0 6px; }
+.trow .why { color: #a05a00; font-size: 11px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; }
+#derivDlg .fl { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+#derivDlg .fl > span { width: 60px; flex: none; color: var(--mute); }
+#derivDlg .fl input { flex: 1; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; }
+#dExpr { font-family: ui-monospace, monospace; }
+#derivDlg p { margin: 4px 0 6px 68px; }
+#derivDlg .mute { color: var(--mute); font-size: 12px; }
+#dParams { display: flex; flex-wrap: wrap; gap: 4px; max-height: 120px; overflow: auto; margin: 0 0 8px 68px; }
+#dParams .chip { font-size: 11px; padding: 1px 6px; border-radius: 10px; }
+#dParams .dchip { border-color: var(--accent); }
+#dScale { display: flex; }
+#dScale button { border-radius: 0; margin-left: -1px; }
+#dScale button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+#dScale button:last-child { border-radius: 0 4px 4px 0; }
+#dScale button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+#dInfo { margin: 8px 0 0 68px; min-height: 36px; font-size: 12px; }
+#dInfo.err { color: #c0271d; }
+#views button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+#gridWrap[hidden], #kinView[hidden] { display: none; }
+#kinView { flex: 1; overflow: auto; padding: 12px 16px; background: #fff; }
+#kinForm { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+#kinForm .kf { display: flex; align-items: center; gap: 6px; }
+#kinForm .kf > span:first-child { color: var(--mute); font-size: 12px; }
+#kinForm .kx { color: var(--mute); font-size: 12px; display: inline-flex; gap: 4px; align-items: center; }
+#kinForm .kx[hidden] { display: none; }
+#kinForm input, #kinForm select { padding: 3px 4px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+#kinNote { color: var(--mute); font-size: 12px; margin: 10px 0 6px; }
+.kchart { width: 100%; }
+#kinTable { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+#kinTable th, #kinTable td { padding: 3px 10px; border-bottom: 1px solid #e6e9ec; text-align: left; white-space: nowrap; }
+#kinTable th { font-size: 11px; color: var(--mute); font-weight: 600; cursor: help; }
+#kinTable .n { text-align: right; }
+#kinTable td.why { color: #a05a00; font-size: 12px; }
+#kinTable .sw { display: inline-block; }
+#bar button { white-space: nowrap; }
+#bar #status { min-width: 0; }
+#kinTable tr.click { cursor: pointer; }
+#kinTable tr.click:hover { background: #f3f6f9; }
+#kinTable tr.off td { color: #a9b1ba; }
+#kinTable tr.off .sw { opacity: .25; }
+#kinForm input[type=number] { text-align: right; }
