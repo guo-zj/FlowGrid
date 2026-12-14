@@ -1558,6 +1558,118 @@ function exportKin() {
 document.querySelectorAll('#views button').forEach(b => b.onclick = () => setView(b.dataset.view));
 window.addEventListener('resize', () => { if (view === 'kin') scheduleKin(); });
 
+/* ---------------- save and open analysis files ---------------- */
+// A session file is the workspace JSON plus {flowgrid: 1, name, saved}. A package is a .zip with
+// session.flowgrid.json and data/<folder>/..., its paths written as "@pkg/data/<folder>/...".
+const under = (p, root) => { root = root.replace(/\/$/, ''); return p === root || p.startsWith(root + '/'); };
+function mapPaths(w, f) {
+  const m = p => typeof p === 'string' ? f(p) : p;
+  w.folders = (w.folders || []).map(m); w.collapsed = (w.collapsed || []).map(m); w.active = m(w.active);
+  (w.gates || []).forEach(g => { g.sample = m(g.sample); });
+  (w.derived || []).forEach(d => { d.sample = m(d.sample); });
+  (w.plots || []).forEach(p => { p.sample = m(p.sample); });
+  if (w.kin && w.kin.folder) w.kin.folder = m(w.kin.folder);
+  return w;
+}
+// Replace path prefixes, longest first, e.g. {"/old/data": "/new/data"}.
+const rerooter = map => { const ks = Object.keys(map).sort((a, b) => b.length - a.length); return p => { const k = ks.find(k => under(p, k)); return k ? map[k] + p.slice(k.replace(/\/$/, '').length) : p; }; };
+const fmtBytes = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1e3)) + ' KB';
+const safeName = n => n.replace(/[^\w.\- ]+/g, '_').trim() || 'FlowGrid analysis';
+function download(href, name) { const a = document.createElement('a'); a.href = href; a.download = name; document.body.append(a); a.click(); a.remove(); }
+let lastSaveName = '';
+async function saveDialog() {
+  const dlg = $('#saveDlg'), nm = $('#sName'), info = $('#sDataInfo'), msg = $('#sMsg'), ok = $('#sOk');
+  if (dlg.open) return;
+  nm.value = lastSaveName || 'FlowGrid ' + new Date().toISOString().slice(0, 10);
+  msg.textContent = ''; msg.className = ''; ok.disabled = false;
+  info.textContent = 'Counting files…';
+  dlg.showModal(); nm.select();
+  try {
+    const r = await (await api('/api/package/info', { method: 'POST', body: JSON.stringify({ folders: S.folders.map(f => f.path) }) })).json();
+    info.textContent = 'Includes the .fcs files of ' + S.folders.length + (S.folders.length === 1 ? ' folder: ' : ' folders: ') + r.files.toLocaleString() + ' files, ' + fmtBytes(r.bytes) + ' before compression.'
+      + (r.missing.length ? ' Missing, so left out: ' + r.missing.join(', ') + '.' : '');
+  } catch (e) { info.textContent = 'Could not count the files: ' + e.message; }
+  ok.onclick = async () => {
+    const name = nm.value.trim() || 'FlowGrid analysis', withData = dlg.querySelector('input[name=sKind]:checked').value === 'zip';
+    lastSaveName = name;
+    const meta = { flowgrid: 1, name, saved: new Date().toISOString() };
+    if (!withData) {
+      const url = URL.createObjectURL(new Blob([JSON.stringify(Object.assign(meta, wsData()), null, 1)], { type: 'application/json' }));
+      download(url, safeName(name) + '.flowgrid.json'); setTimeout(() => URL.revokeObjectURL(url), 2000);
+      dlg.close(); note = 'Saved ' + safeName(name) + '.flowgrid.json to your browser\'s download folder.'; refresh(); return;
+    }
+    ok.disabled = true; msg.className = ''; msg.textContent = 'Packing the data…';
+    try {
+      const used = new Set(), folders = S.folders.map(f => {
+        const b = safeName(f.tree.name).replace(/[. ]+$/, '') || 'data';
+        let a = b, k = 2; while (used.has(a)) a = b + '_' + k++;
+        used.add(a); return { path: f.path, arc: 'data/' + a };
+      });
+      const map = {}; folders.forEach(f => { map[f.path] = '@pkg/' + f.arc; });
+      const session = mapPaths(Object.assign(meta, JSON.parse(JSON.stringify(wsData()))), rerooter(map));
+      const r = await (await api('/api/package', { method: 'POST', body: JSON.stringify({ name, session, folders }) })).json();
+      download('/api/package/' + r.token, safeName(name) + '.zip');
+      dlg.close(); note = 'Saved ' + safeName(name) + '.zip (' + fmtBytes(r.bytes) + ') to your browser\'s download folder.'; refresh();
+    } catch (e) { msg.className = 'err'; msg.textContent = 'Could not pack the data: ' + e.message; ok.disabled = false; }
+  };
+  $('#sCancel').onclick = () => dlg.close();
+}
+function openDialog() {
+  const dlg = $('#openDlg'), file = $('#oFile'), msg = $('#oMsg'), ok = $('#oOk'), zipRow = $('#oZip'), dest = $('#oDest'), miss = $('#oMissing');
+  if (dlg.open) return;
+  file.value = ''; msg.textContent = ''; msg.className = ''; zipRow.hidden = true; miss.replaceChildren(); ok.disabled = true;
+  let session = null, isZip = false;
+  file.onchange = async () => {
+    session = null; ok.disabled = true; msg.textContent = ''; msg.className = ''; miss.replaceChildren();
+    const f = file.files[0];
+    if (!f) return;
+    isZip = /\.zip$/i.test(f.name);
+    zipRow.hidden = !isZip;
+    if (isZip) { dest.value = '~/flowgrid-data/' + safeName(f.name.replace(/\.zip$/i, '')); ok.disabled = false; return; }
+    try {
+      session = JSON.parse(await f.text());
+      if (!session || !Array.isArray(session.folders) || !Array.isArray(session.gates)) throw new Error('This is not a FlowGrid session file.');
+    } catch (e) { msg.className = 'err'; msg.textContent = e instanceof SyntaxError ? 'This file is not valid JSON, so it is not a FlowGrid session file.' : e.message; session = null; return; }
+    // Folders that are not where the session says: ask where they are now.
+    const gone = [];
+    await Promise.all(session.folders.map(async p => { try { await api('/api/ls?path=' + encodeURIComponent(p)); } catch (e) { gone.push(p); } }));
+    if (gone.length) {
+      miss.append(el('p', 'err', gone.length === 1 ? 'This data folder is not at its saved location. Where is it now? Leave it empty to open without it.' : 'These data folders are not at their saved locations. Where are they now? Leave a field empty to open without that folder.'));
+      gone.forEach(p => { const r = el('label', 'fl'), i = el('input'); i.dataset.from = p; i.placeholder = '/path/to/' + p.split('/').pop(); i.spellcheck = false; r.append(el('span', 'mono', p), i); miss.append(r); });
+    }
+    ok.disabled = false;
+  };
+  ok.onclick = async () => {
+    ok.disabled = true; msg.className = ''; msg.textContent = isZip ? 'Unpacking…' : 'Opening…';
+    try {
+      let w;
+      if (isZip) {
+        const r = await (await api('/api/unpack?dest=' + encodeURIComponent(dest.value.trim()), { method: 'POST', body: file.files[0] })).json();
+        w = mapPaths(r.session, p => p.startsWith(r.prefix) ? r.dest + '/' + p.slice(r.prefix.length) : p);
+      } else {
+        const map = {};
+        miss.querySelectorAll('input').forEach(i => { if (i.value.trim()) map[i.dataset.from] = i.value.trim().replace(/\/$/, ''); });
+        w = mapPaths(session, rerooter(map));
+      }
+      await api('/api/backup', { method: 'POST', body: JSON.stringify(wsData()) });
+      opening = true; clearTimeout(saveT);
+      delete w.flowgrid; delete w.saved;
+      await api('/api/workspace', { method: 'PUT', body: JSON.stringify(w) });
+      sessionStorage.setItem('flowgrid.opened', (w.name || 'the analysis') + (isZip ? ' (data in ' + dest.value.trim() + ')' : ''));
+      location.reload();
+    } catch (e) { opening = false; msg.className = 'err'; msg.textContent = e.message; ok.disabled = false; }
+  };
+  $('#oCancel').onclick = () => dlg.close();
+  dlg.showModal();
+}
+$('#saveBtn').onclick = saveDialog;
+$('#openBtn').onclick = openDialog;
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (e.key === 's') { e.preventDefault(); saveDialog(); }
+  else if (e.key === 'o') { e.preventDefault(); openDialog(); }
+});
+
 /* ---------------- folder dialog ---------------- */
 async function browse(path) {
   const info = $('#fInfo'), list = $('#fList');
@@ -1599,15 +1711,19 @@ document.addEventListener('keydown', e => {
 });
 
 let saveT = 0;
+const wsData = () => ({
+  v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin,
+  nextPlot: S.nextPlot, nextGate: S.nextGate,
+  plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
+});
+let opening = false;  // set while replacing the workspace from a file, so a pending autosave cannot overwrite it
 function save() {
   clearTimeout(saveT);
+  if (opening) return;
   $('#saved').textContent = '';
   saveT = setTimeout(async () => {
-    const body = JSON.stringify({
-      v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin,
-      nextPlot: S.nextPlot, nextGate: S.nextGate,
-      plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
-    });
+    if (opening) return;
+    const body = JSON.stringify(wsData());
     try { await api('/api/workspace', { method: 'PUT', body }); $('#saved').textContent = 'Saved'; }
     catch (e) { $('#saved').textContent = 'Not saved'; }
   }, 500);
@@ -1630,5 +1746,7 @@ async function init() {
   (w.plots || []).forEach(p => { S.plots.push(p); makePlot(p); });
   renderTree(); headers(); growGrid(); renderPops();
   if (S.active) setActive(S.active);
+  const op = sessionStorage.getItem('flowgrid.opened');
+  if (op) { sessionStorage.removeItem('flowgrid.opened'); note = 'Opened ' + op + '. The previous analysis was backed up in ~/.flowgrid/backups.'; refresh(); }
 }
 init();

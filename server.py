@@ -11,7 +11,14 @@ import argparse
 import json
 import mimetypes
 import os
+import re
+import secrets
+import shutil
 import sys
+import tempfile
+import threading
+import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -19,6 +26,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".flowgrid")
 WORKSPACE = os.path.join(STATE_DIR, "workspace.json")
+BACKUPS = os.path.join(STATE_DIR, "backups")
+TMP_DIR = os.path.join(STATE_DIR, "tmp")
+SESSION_NAME = "session.flowgrid.json"
+PKG = "@pkg/"            # prefix of paths inside a packaged session; replaced by the unpack folder
+PACKAGES = {}            # token -> (zip path, download name); each is served once, then deleted
+PKG_LOCK = threading.Lock()
 MAX_DEPTH = 6
 MAX_FILES = 5000
 
@@ -104,6 +117,75 @@ def fcs_params(path):
     return [kv.get("$P%dN" % k, "P%d" % k) for k in range(1, n + 1)]
 
 
+def files_under(folder):
+    out = []
+
+    def walk(n):
+        out.extend(f["path"] for f in n["files"])
+        for d in n["dirs"]:
+            walk(d)
+    walk(scan(norm(folder)))
+    return out
+
+
+def build_package(req):
+    """Zip the session and every .fcs file under the session's folders. Returns (token, size)."""
+    folders = req.get("folders") or []
+    for f in folders:
+        if not re.fullmatch(r"data/[^/\\]+", f.get("arc", "")) or f["arc"].endswith((".", " ")):
+            raise ValueError("Bad folder name in package: %r" % f.get("arc"))
+        if not os.path.isdir(norm(f.get("path"))):
+            raise ValueError("Folder not found: " + str(f.get("path")))
+    os.makedirs(TMP_DIR, exist_ok=True)
+    fd, path = tempfile.mkstemp(suffix=".zip", dir=TMP_DIR)
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            z.writestr(SESSION_NAME, json.dumps(req["session"], indent=1))
+            for f in folders:
+                root = norm(f["path"])
+                for fp in files_under(root):
+                    z.write(fp, f["arc"] + "/" + os.path.relpath(fp, root).replace(os.sep, "/"))
+    except Exception:
+        os.unlink(path)
+        raise
+    name = re.sub(r"[^\w.\- ]+", "_", req.get("name") or "FlowGrid analysis").strip() or "FlowGrid analysis"
+    token = secrets.token_urlsafe(16)
+    with PKG_LOCK:
+        PACKAGES[token] = (path, name + ".zip")
+    return token, os.path.getsize(path)
+
+
+def unpack(zpath, dest):
+    """Extract a FlowGrid package into dest (must be new or empty). Returns the session dict."""
+    dest = norm(dest)
+    if os.path.exists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
+        raise FileExistsError("The folder %s already exists and is not empty. Choose another folder." % dest)
+    with zipfile.ZipFile(zpath) as z:
+        names = z.namelist()
+        if SESSION_NAME not in names:
+            raise ValueError("This .zip is not a FlowGrid package (it has no %s)." % SESSION_NAME)
+        session = json.loads(z.read(SESSION_NAME))
+        members = []
+        for n in names:
+            if n == SESSION_NAME or n.endswith("/"):
+                continue
+            parts = n.split("/")
+            # Only .fcs files under data/, with no absolute paths or ".." that could escape dest.
+            if parts[0] != "data" or not is_fcs(n) or any(p in ("", ".", "..") for p in parts) or "\\" in n:
+                continue
+            members.append(n)
+        os.makedirs(dest, exist_ok=True)
+        for n in members:
+            out = os.path.join(dest, *n.split("/"))
+            if not os.path.abspath(out).startswith(dest + os.sep):
+                continue
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with z.open(n) as src, open(out, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+    return session, dest, len(members)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -146,6 +228,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not is_fcs(path) or not os.path.isfile(path):
                     return self.fail(404, "Not an .fcs file: " + path)
                 return self.send_json({"names": fcs_params(path)})
+            if u.path.startswith("/api/package/"):
+                with PKG_LOCK:
+                    item = PACKAGES.pop(u.path[len("/api/package/"):], None)
+                if not item:
+                    return self.fail(404, "This package link has expired. Save it again.")
+                path, name = item
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(os.path.getsize(path)))
+                    self.send_header("Content-Disposition", "attachment; filename=\"%s\"" % name.replace('"', ""))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    with open(path, "rb") as f:
+                        shutil.copyfileobj(f, self.wfile, 1 << 20)
+                finally:
+                    os.unlink(path)
+                return
             if u.path == "/api/workspace":
                 if os.path.isfile(WORKSPACE):
                     with open(WORKSPACE, "rb") as f:
@@ -178,6 +278,61 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(body)
             os.replace(tmp, WORKSPACE)
             self.send_json({"ok": True})
+        except Exception as e:
+            self.fail(400, str(e))
+
+
+    def read_body_json(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            if u.path == "/api/package/info":
+                out = {"files": 0, "bytes": 0, "missing": []}
+                for p in self.read_body_json().get("folders", []):
+                    if not os.path.isdir(norm(p)):
+                        out["missing"].append(p)
+                        continue
+                    for fp in files_under(p):
+                        out["files"] += 1
+                        out["bytes"] += os.path.getsize(fp)
+                return self.send_json(out)
+            if u.path == "/api/package":
+                token, size = build_package(self.read_body_json())
+                return self.send_json({"token": token, "bytes": size})
+            if u.path == "/api/backup":
+                body = self.read_body_json()
+                os.makedirs(BACKUPS, exist_ok=True)
+                path = os.path.join(BACKUPS, "workspace-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+                with open(path, "w") as f:
+                    json.dump(body, f)
+                return self.send_json({"path": path})
+            if u.path == "/api/unpack":
+                if not q.get("dest"):
+                    return self.fail(400, "Choose a folder to put the data in.")
+                n = int(self.headers.get("Content-Length", "0"))
+                os.makedirs(TMP_DIR, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=TMP_DIR, suffix=".zip") as tmp:
+                    left = n
+                    while left > 0:
+                        chunk = self.rfile.read(min(left, 1 << 20))
+                        if not chunk:
+                            break
+                        tmp.write(chunk)
+                        left -= len(chunk)
+                    tmp.flush()
+                    if not zipfile.is_zipfile(tmp.name):
+                        return self.fail(400, "This file is not a .zip archive.")
+                    session, dest, count = unpack(tmp.name, q["dest"])
+                return self.send_json({"session": session, "dest": dest, "files": count, "prefix": PKG})
+            return self.fail(404, "Not found")
+        except FileExistsError as e:
+            self.fail(409, str(e))
+        except PermissionError as e:
+            self.fail(403, "Permission denied: " + str(e.filename or e))
         except Exception as e:
             self.fail(400, str(e))
 

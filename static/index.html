@@ -9,6 +9,10 @@
 <body>
 <header id="bar">
   <div class="brand">FlowGrid</div>
+  <div class="group">
+    <button id="openBtn" title="Open a saved analysis (Ctrl+O)">Open…</button>
+    <button id="saveBtn" title="Save the analysis to a file (Ctrl+S)">Save…</button>
+  </div>
   <div class="group" id="tools" role="toolbar" aria-label="Gate tools">
     <button data-tool="pointer" class="on" title="Select and edit gates (V)">Pointer</button>
     <button data-tool="polygon" title="Polygon gate (P). Click to add points, double-click to close.">Polygon</button>
@@ -87,6 +91,29 @@
     <p class="mute">The axis scale used when you put this parameter on a plot; you can still switch an axis later. Log handles values below 1, so it suits ratios.</p>
     <div id="dInfo"></div>
     <div class="dbtns"><button type="button" id="dCancel">Cancel</button><button type="button" id="dOk" class="primary">Add</button></div>
+  </form>
+</dialog>
+<dialog id="saveDlg">
+  <form method="dialog">
+    <h2>Save the analysis</h2>
+    <label class="fl"><span>Name</span><input id="sName" type="text" spellcheck="false" autocomplete="off"></label>
+    <label class="opt"><input type="radio" name="sKind" value="json" checked> <b>Session only</b> (a small .flowgrid.json file)
+      <span class="mute">Folders, gates, derived parameters, plots and Kinetics settings. The .fcs files stay where they are; if they move, you can point to the new place when you open it.</span></label>
+    <label class="opt"><input type="radio" name="sKind" value="zip"> <b>Session and data</b> (a .zip file)
+      <span class="mute" id="sDataInfo"></span></label>
+    <div id="sMsg"></div>
+    <div class="dbtns"><button type="button" id="sCancel">Cancel</button><button type="button" id="sOk" class="primary">Save</button></div>
+  </form>
+</dialog>
+<dialog id="openDlg">
+  <form method="dialog">
+    <h2>Open an analysis</h2>
+    <p class="mute">A .flowgrid.json session or a .zip saved with data. This replaces the current analysis; FlowGrid backs it up to ~/.flowgrid/backups first.</p>
+    <input id="oFile" type="file" accept=".json,.zip,application/json,application/zip">
+    <label class="fl" id="oZip" hidden><span>Put the data in</span><input id="oDest" type="text" spellcheck="false" autocomplete="off"></label>
+    <div id="oMissing"></div>
+    <div id="oMsg"></div>
+    <div class="dbtns"><button type="button" id="oCancel">Cancel</button><button type="button" id="oOk" class="primary">Open</button></div>
   </form>
 </dialog>
 <div id="pop" hidden></div>

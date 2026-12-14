@@ -161,3 +161,12 @@ button:disabled { opacity: .5; cursor: default; }
 #kinTable tr.off td { color: #a9b1ba; }
 #kinTable tr.off .sw { opacity: .25; }
 #kinForm input[type=number] { text-align: right; }
+#saveDlg .fl, #openDlg .fl { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+#saveDlg .fl > span, #openDlg .fl > span { flex: none; color: var(--mute); }
+#saveDlg .fl input, #openDlg .fl input { flex: 1; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; min-width: 0; }
+#saveDlg .opt { display: block; margin: 10px 0; }
+#saveDlg .opt .mute, #openDlg .mute { display: block; color: var(--mute); font-size: 12px; margin: 2px 0 0 22px; }
+#openDlg p.mute { margin: 0 0 10px; }
+#oMissing .mono { font-family: ui-monospace, monospace; font-size: 11px; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sMsg, #oMsg { min-height: 18px; margin-top: 6px; font-size: 12px; color: var(--mute); }
+#sMsg.err, #oMsg.err, #oMissing .err { color: #c0271d; }
