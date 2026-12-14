@@ -106,3 +106,7 @@ button:disabled { opacity: .5; cursor: default; }
 .applying .trow.file { padding-left: 24px; }
 .applying .trow.file.active { background: #e3e7eb; color: var(--ink); }
 .trow.file.gated .nm::after { content: "  \25CF"; font-size: 8px; opacity: .65; vertical-align: 1px; }
+#applyDlg p { margin: 0 0 10px; line-height: 1.4; }
+#applyDlg .mute { color: var(--mute); font-size: 12px; }
+#aRestRow { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+#aRestRow[hidden] { display: none; }

@@ -24,8 +24,9 @@ The user's stated direction is "start from the basic functions", so expect to ke
 
 ## State of things right now
 
-- Everything in this folder was written from a cloud sandbox and copied here file by file. **Nothing has ever been executed on riga by the previous session**, and the user had not yet confirmed a successful launch when this was written. Your first job is to run it and check it works here.
-- This folder is **not a git repository**. Run `git init` and commit the current state before changing anything.
+- Launched and checked on riga on 2026-12-14: the server runs detached on 8790, and in the browser the user's own data (`~/Documents/flow/20261209_BCR`, 6 files, polygon gate P2) gave counts that exactly match numpy on all six samples.
+- The folder is a git repository (initialised 2026-12-14). The user keeps work on the checked-out branch.
+- To test without touching the user's saved workspace, run a second instance with its own state folder: `HOME=<tmpdir> python3 server.py --port 8791`, with a copy of `~/.flowgrid/workspace.json` in `<tmpdir>/.flowgrid/`.
 - `flowgrid.sh` was copied without an executable bit; it is run as `bash flowgrid.sh …`. `chmod +x` is fine.
 - The systemd unit `flowgrid.service` exists but is **not installed**. Do not install it unless the user asks (README has the commands).
 - What was verified in the sandbox (headless Chromium via Playwright, against 7 real files copied from `~/flow`): FCS parsing; rectangle, polygon, range and ellipse counts matched independent calculations exactly; live update of a linked plot while dragging a gate; log/linear toggle with gate redraw; sample switching; workspace save and reload; Apply gating including a whole-folder tick; independence of copies; the launcher's start/stop/restart/status and port-clash message.
@@ -105,7 +106,7 @@ Runtime only:
 - `sampleOf` (lazy fetch + parse), `tcol`, `autoRange`.
 - Gates: `gatesOf`, `gate`, `descendants`, `invalidate`, `maskFor`, `countOf`, `computeMask`, `shownGates(plot)` (gates of the plot's sample whose parent is the plot's population and whose parameters match the plot's axes in the same order).
 - Coordinates: `u2p` / `p2u` (plot scale units ↔ canvas px), `g2p` / `p2g` (gate units ↔ px, converting scale when they differ), `defPts` / `setDef` (points that define a gate, used for moving), `handles` / `setHandle` (resize handles).
-- `gateChanged`, `deleteGate`, `applyGating`.
+- `gateChanged`, `deleteGate`, `mergePlan`, `applyGating(src, modes)`, `chooseModes`, `askMode` (the `#applyDlg` dialog).
 - Drawing: `renderBase` (events + axes on the `base` canvas; density = counts per device pixel, 3-pass box blur, log colour map `LUT`), `renderOverlay` (gates, labels, handles, in-progress shape on the `ov` canvas), `ticks`, `drawAxes`.
 - `refresh(base)`: the only way to redraw. `refresh()` redraws overlays and the Populations panel; `refresh([plotIds])` or `refresh(true)` also redraws those plots' events. Batched in one `requestAnimationFrame`.
 - Plot DOM: `makePlot`, `geom`, `axisButtons`, `findSpot`, `addPlot`, `defaultPlots`, `headers` (rebuilds every plot's sample and population menus; call it whenever gates, folders, the active sample or a plot's sample change).
@@ -118,7 +119,8 @@ Runtime only:
 
 - Display names strip the folder name prefix from file names (`260710_RAMOS_AD_unstim_kinetics.fcs` in folder `260710_RAMOS_AD` shows as `unstim_kinetics`).
 - If a plot's population does not exist in the sample it is showing, the plot says so rather than falling back to All Events.
-- Apply gating **replaces** the targets' existing gates. Copies are independent afterwards. The user was told this and has not objected, but has not explicitly confirmed it either.
+- Apply gating asks per target (decided by the user 2026-12-14): for each ticked sample that has gates the source lacks (`mergePlan(src, t).extras`) or matched gates that differ from the source's (`.changed`, which both modes overwrite), a dialog offers Replace / Merge / Skip this sample / Cancel, with a "Do the same for the remaining" checkbox. Targets with neither are merged silently (nothing of theirs is lost). The user expects the prompt when re-applying an edited gate, so do not narrow this back to extras only. Merge matches target gates to source gates by id, else by name under the same matched parent, re-ids name-matched gates to the source id (re-pointing children and plots), and keeps unmatched gates. Cancel and Esc apply nothing and keep the ticks. Copies are independent afterwards.
+- `askMode` resolves Esc through the dialog's `cancel` event, not `close`: `close` is queued and would land on the next prompt.
 - New gate names are the lowest unused `Pn` within the sample.
 - Double-click inside a gate opens a new plot of that population; double-click a gate label or a Populations row renames.
 - Deleting a gate deletes its descendants and moves plots that showed them up to the parent.

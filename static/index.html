@@ -49,6 +49,19 @@
     </div>
   </form>
 </dialog>
+<dialog id="applyDlg">
+  <form method="dialog">
+    <h2 id="aTitle"></h2>
+    <p id="aText"></p>
+    <label id="aRestRow"><input type="checkbox" id="aRest"> <span id="aRestTxt"></span></label>
+    <div class="dbtns">
+      <button type="button" data-m="cancel">Cancel</button>
+      <button type="button" data-m="skip">Skip this sample</button>
+      <button type="button" data-m="replace">Replace</button>
+      <button type="button" data-m="merge" class="primary">Merge</button>
+    </div>
+  </form>
+</dialog>
 <div id="pop" hidden></div>
 <script src="app.js"></script>
 </body>

@@ -11,6 +11,7 @@ const COLORS = ['#d1362b', '#1f77d0', '#1e9e58', '#b3579f', '#d98a14', '#0f9aa8'
 
 const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], nextPlot: 1, nextGate: 1 };
 let tool = 'pointer', sel = null, focusId = null, draw = null, drag = null;   // sel is the selected gate object
+let note = null;  // one-off message (e.g. Apply gating result) shown until the active sample changes
 let applyMode = null;        // while choosing targets for "Apply gating": {src, checked:Set}
 const samples = new Map();   // path -> {state:'loading'|'ok'|'error', ...}
 let fileOrder = [];          // every file path, in tree order
@@ -286,15 +287,85 @@ function deleteGate(g) {
   if (sel && sel.sample === g.sample && ids.has(sel.id)) sel = null;
   headers(); refresh(true); save();
 }
-function applyGating(src, targets) {
-  const from = gatesOf(src);
-  S.gates = S.gates.filter(g => !targets.includes(g.sample));
-  for (const t of targets) {
-    from.forEach(g => S.gates.push(Object.assign(JSON.parse(JSON.stringify(g)), { sample: t })));
+// What merging src's gates into t would do. A target gate matches a source gate by id
+// (earlier copies share ids), otherwise by name under the same (matched) parent.
+// remap: target id -> source id for gates matched by name. extras: target gates with no match.
+// changed: matched target gates that differ from their source gate (they get overwritten either way).
+function mergePlan(src, t) {
+  const from = gatesOf(src), have = gatesOf(t), haveIds = new Set(have.map(g => g.id));
+  const remap = new Map(), matched = new Set(have.filter(h => from.some(g => g.id === h.id)).map(h => h.id));
+  const mapped = id => id == null ? null : (remap.get(id) || id);
+  const order = [];  // source gates, parents before children
+  (function walk(par) { from.filter(g => (g.parent || null) === par).forEach(g => { order.push(g); walk(g.id); }); })(null);
+  for (const g of order) {
+    if (haveIds.has(g.id)) continue;
+    const h = have.find(h => !matched.has(h.id) && h.name === g.name && mapped(h.parent) === (g.parent || null));
+    if (h) { remap.set(h.id, g.id); matched.add(h.id); }
+  }
+  const sig = g => JSON.stringify([g.name, g.type, g.parent || null, g.x, g.y, g.xs, g.ys, g.g]);
+  const changed = have.filter(h => matched.has(h.id)).filter(h => {
+    const g = from.find(g => g.id === mapped(h.id));
+    return sig(g) !== sig(Object.assign({}, h, { parent: mapped(h.parent) }));
+  });
+  return { remap, extras: have.filter(h => !matched.has(h.id)), changed, mapped };
+}
+// modes: Map(target path -> 'replace' | 'merge'). Targets not in the map are left alone.
+function applyGating(src, modes) {
+  const from = gatesOf(src), out = [];
+  for (const [t, mode] of modes) {
+    const copies = from.map(g => Object.assign(JSON.parse(JSON.stringify(g)), { sample: t }));
+    if (mode === 'merge') {
+      const { remap, extras, mapped } = mergePlan(src, t);
+      extras.forEach(h => { h.parent = mapped(h.parent); });
+      copies.push(...extras);
+      S.plots.forEach(p => { if (plotPath(p) === t && remap.has(p.pop)) p.pop = remap.get(p.pop); });
+    }
+    out.push(...copies);
     const s = samples.get(t);
     if (s && s.state === 'ok') { s.masks.clear(); s.counts.clear(); }
   }
-  if (sel && targets.includes(sel.sample)) sel = null;
+  S.gates = S.gates.filter(g => !modes.has(g.sample)).concat(out);
+  if (sel && modes.has(sel.sample)) sel = null;
+}
+// Ask Replace / Merge / Skip for each target that would lose something: gates the source lacks,
+// or shared gates that differ from the source's. Others merge silently (nothing of theirs is lost). Resolves to the modes map, or null if cancelled.
+async function chooseModes(src, targets) {
+  const modes = new Map(), ask = targets.filter(t => { const m = mergePlan(src, t); return m.extras.length || m.changed.length; });
+  let all = null;
+  for (const t of targets) {
+    if (!ask.includes(t)) { modes.set(t, 'merge'); continue; }
+    let m = all;
+    if (!m) {
+      const r = await askMode(src, t, mergePlan(src, t), ask.length - ask.indexOf(t) - 1);
+      if (r.mode === 'cancel') return null;
+      m = r.mode;
+      if (r.rest) all = m;
+    }
+    if (m !== 'skip') modes.set(t, m);
+  }
+  return modes;
+}
+function askMode(src, t, plan, left) {
+  const dlg = $('#applyDlg'), rest = $('#aRest'), S_ = baseName(src);
+  const list = gs => { const n = gs.map(g => g.name); return n.length > 6 ? n.slice(0, 6).join(', ') + ' and ' + (n.length - 6) + ' more' : n.join(', '); };
+  $('#aTitle').textContent = 'Apply gating to ' + baseName(t);
+  const lines = [baseName(t) + ' already has gates.'];
+  if (plan.changed.length) lines.push((plan.changed.length === 1 ? 'Its ' + list(plan.changed) + ' differs' : 'Its ' + list(plan.changed) + ' differ')
+    + ' from ' + S_ + ' and will be overwritten with ' + S_ + "'s version by Replace or Merge.");
+  lines.push(plan.extras.length ? 'It also has ' + (plan.extras.length === 1 ? 'a gate' : 'gates') + ' that ' + S_ + ' does not: ' + list(plan.extras) + '. Replace removes '
+    + (plan.extras.length === 1 ? 'it' : 'them') + '; Merge keeps ' + (plan.extras.length === 1 ? 'it' : 'them') + '.'
+    : 'It has no other gates, so Replace and Merge give the same result.');
+  $('#aText').textContent = lines.join(' ');
+  rest.checked = false;
+  $('#aRestRow').hidden = !left;
+  $('#aRestTxt').textContent = 'Do the same for the remaining ' + left + (left === 1 ? ' sample' : ' samples') + ' that already ' + (left === 1 ? 'has' : 'have') + ' gates';
+  return new Promise(res => {
+    // Esc arrives as 'cancel' (synchronous). Not 'close': that event is queued and would land on the next prompt.
+    const done = mode => { dlg.close(); res({ mode, rest: rest.checked }); };
+    dlg.querySelectorAll('[data-m]').forEach(b => b.onclick = () => done(b.dataset.m));
+    dlg.oncancel = e => { e.preventDefault(); done('cancel'); };
+    dlg.showModal();
+  });
 }
 
 /* ---------------- drawing ---------------- */
@@ -866,15 +937,21 @@ function renderTree() {
   if (am) {
     const k = am.checked.size, go = el('button', 'primary', 'Apply to ' + k + (k === 1 ? ' sample' : ' samples')), no = el('button', '', 'Cancel');
     go.disabled = !k;
-    go.onclick = () => {
-      const targets = [...am.checked];
-      applyGating(am.src, targets);
+    go.onclick = async () => {
+      go.disabled = true;
+      const modes = await chooseModes(am.src, [...am.checked]);
+      if (!modes) { go.disabled = false; return; }  // cancelled: stay in apply mode, ticks kept
+      applyGating(am.src, modes);
       applyMode = null; renderTree(); headers(); refresh(true); save();
-      $('#status').textContent = 'Gating from ' + baseName(am.src) + ' applied to ' + targets.length + (targets.length === 1 ? ' sample.' : ' samples.');
+      const k = [...modes.values()], skipped = am.checked.size - modes.size;
+      const n = x => x + (x === 1 ? ' sample' : ' samples');
+      note = modes.size ? 'Gating from ' + baseName(am.src) + ' applied to ' + n(modes.size)
+        + ' (' + k.filter(m => m === 'replace').length + ' replaced, ' + k.filter(m => m === 'merge').length + ' merged'
+        + (skipped ? ', ' + skipped + ' skipped' : '') + ').' : 'Nothing applied: every sample was skipped.';
     };
     no.onclick = () => { applyMode = null; renderTree(); };
     const btns = el('div', 'abtns'); btns.append(no, go);
-    bar.replaceChildren(el('div', '', 'Tick the samples or folders that should get the gates of ' + baseName(am.src) + '. Gates they already have are replaced.'), btns);
+    bar.replaceChildren(el('div', '', 'Tick the samples or folders that should get the gates of ' + baseName(am.src) + '. If a ticked sample has gates of its own, you choose whether to replace or merge them.'), btns);
   }
   markGated();
 }
@@ -883,7 +960,7 @@ function markGated() {
   document.querySelectorAll('#tree .file').forEach(r => r.classList.toggle('gated', has.has(r.dataset.path)));
 }
 function setActive(path) {
-  S.active = path;
+  S.active = path; note = null;
   document.querySelectorAll('#tree .file').forEach(r => r.classList.toggle('active', r.dataset.path === path));
   const r = document.querySelector('#tree .file.active'); if (r) r.scrollIntoView({ block: 'nearest' });
   const s = sampleOf(path);
@@ -937,6 +1014,7 @@ $('#applyBtn').onclick = () => {
   renderTree(); renderPops();
 };
 function status() {
+  if (note) { $('#status').textContent = note; return; }
   const s = samples.get(S.active);
   $('#status').textContent = !S.active ? '' : baseName(S.active) + (s && s.state === 'ok' ? '  ·  ' + s.n.toLocaleString() + ' events' : '');
 }
