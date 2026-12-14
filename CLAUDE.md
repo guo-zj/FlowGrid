@@ -1,0 +1,150 @@
+# FlowGrid: handoff notes for Claude Code
+
+FlowGrid is a browser-based flow cytometry analysis app for one user (guozj) on the Linux workstation `riga`. This file was written on 2026-12-14 by the Claude chat session that built the first version, so that a Claude Code session on riga can take over. `README.md` is the user-facing guide; this file is for you.
+
+## What the user wants
+
+The user finds FlowJo awkward because gating and plotting happen in separate windows. They want the interaction model of cytometer acquisition software instead:
+
+- One grid holding any number of plots.
+- Draw a gate on one plot and every associated plot updates synchronously, while dragging.
+- A separate tree panel listing experiments. Folders are imported by Linux path; each `.fcs` file is one experiment (called a "sample" in the code). Folders can be added and removed, and several folders can be loaded at once to compare across them.
+- A top control bar with the tools: polygon, rectangle ("square"), ellipse ("circle") gates.
+- Per-axis toggle between log and linear.
+
+Decisions the user made later (do not undo these without asking):
+
+- **Gates belong to a single FCS file**, not to the whole workspace.
+- The Populations panel has **Apply gating…**. It puts the Experiments tree into a checkbox mode; ticking a folder ticks every sample under it; applying copies the active sample's gate tree to the ticked samples.
+- Dot plots render at high resolution (one bin per device pixel).
+- The server must survive a closed terminal.
+- Code lives in `~/Code/flowgrid`. The user is happy for `~/flow` to be read as test data.
+
+The user's stated direction is "start from the basic functions", so expect to keep adding features. Ask before large redesigns; they give short, specific instructions and react to what they see.
+
+## State of things right now
+
+- Everything in this folder was written from a cloud sandbox and copied here file by file. **Nothing has ever been executed on riga by the previous session**, and the user had not yet confirmed a successful launch when this was written. Your first job is to run it and check it works here.
+- This folder is **not a git repository**. Run `git init` and commit the current state before changing anything.
+- `flowgrid.sh` was copied without an executable bit; it is run as `bash flowgrid.sh …`. `chmod +x` is fine.
+- The systemd unit `flowgrid.service` exists but is **not installed**. Do not install it unless the user asks (README has the commands).
+- What was verified in the sandbox (headless Chromium via Playwright, against 7 real files copied from `~/flow`): FCS parsing; rectangle, polygon, range and ellipse counts matched independent calculations exactly; live update of a linked plot while dragging a gate; log/linear toggle with gate redraw; sample switching; workspace save and reload; Apply gating including a whole-folder tick; independence of copies; the launcher's start/stop/restart/status and port-clash message.
+- Not verified: anything by a human hand. Mouse feel, cursor feedback, HiDPI on the real monitor, very large files, other cytometers' FCS files.
+
+## Run
+
+    bash ~/Code/flowgrid/flowgrid.sh start      # background, own session, survives closed terminal
+    bash ~/Code/flowgrid/flowgrid.sh status | stop | restart | logs
+
+URL: http://127.0.0.1:8790. PID file `~/.flowgrid/server.pid`, log `~/.flowgrid/server.log`, saved workspace `~/.flowgrid/workspace.json`. `FLOWGRID_PORT` / `FLOWGRID_HOST` override the defaults.
+
+- Changes under `static/` need only a browser reload (server sends `Cache-Control: no-store`).
+- Changes to `server.py` need `flowgrid.sh restart`.
+- It does not come back after a reboot unless the systemd unit is installed.
+
+### Other things on riga to stay clear of
+
+From a survey the user shared (2026-12-14); re-check before relying on it.
+
+| App | Port, bind | Notes |
+|---|---|---|
+| `~/Code/dualmotif_2comp/pipelines` (3 Flask apps in Singularity) | 5000, 5002, 5003 on 0.0.0.0 | foreground only, was not running |
+| `~/Code/BCR_constructor` (`python3 -m bcr.web`) | **8765** on 127.0.0.1 | running detached since Oct 26 |
+| `~/Code/BCR_binder/cif_viewer` (stdlib http.server, Mol*) | 8770 on 0.0.0.0 with `?key=` | running detached |
+
+FlowGrid's first default port was 8765 and clashed with BCR_constructor; that is why it is 8790. Do not stop or restart those other processes; they are the user's.
+
+## Test data
+
+`~/flow/260710_RAMOS_AD/` (15 files) and `~/flow/260710_RAMOS_test_ZG/` (10 files plus a `concatenated/` subfolder), plus a FlowJo workspace `~/flow/10-Jul-2026.wsp` and a zip. Read-only as far as this project is concerned.
+
+The files are Attune CytPix exports: FCS3.1, `$DATATYPE` F (32-bit float), little-endian, 21 parameters (`Event`, `Time`, `FSC-A`, `SSC-A`, `BL1-A`…`VL1-A`, `FSC-H`, `FSC-W`, `ImageFlag`), 900 to 44,000 events, data starting at byte 8192. Some parameters have a stain label in `$PnS` (for example `VL3-A` = "FuraRed bound-A", `BL3-A` = "FuraRed unbound-A", `YL2-A` = "DCM-7-AAD-A"). Files come in `_baseline` / `_kinetics` pairs: these are calcium-flux style time courses, so Time on the x axis matters to this user. `$SPILLOVER` is present for 13 channels. SSC-A really is small in these files (median near 400, plot range to about 3K); that is the data, not a parsing bug.
+
+## Architecture
+
+No build step, no dependencies, no CDN. Keep it that way unless the user agrees otherwise: riga may be offline and the user starts it with one command.
+
+- `server.py` (Python stdlib, `ThreadingHTTPServer`). Deliberately thin:
+  - `GET /api/ls?path=` directory listing for the folder dialog (`dirs`, `nfcs`, `parent`).
+  - `GET /api/scan?path=` recursive tree of a folder, keeping only branches containing `.fcs` (depth 6, 5000-file cap).
+  - `GET /api/fcs?path=` raw bytes of one `.fcs` file. Refuses anything not ending in `.fcs`.
+  - `GET` / `PUT /api/workspace` the saved workspace JSON.
+  - Static files from `static/`.
+  - Binds 127.0.0.1 by default. There is no authentication; with `--host 0.0.0.0` anyone on the network can list directories and read `.fcs` files. If the user wants network access, add a key like cif_viewer has.
+- `static/app.js` (plain JS, one file, about 1000 lines): FCS parsing, gating, rendering, all UI. `static/index.html` and `static/style.css` are small.
+
+Everything heavy runs in the browser on typed arrays, which is what makes live gate dragging cheap. Measured in the sandbox: a 44k-event dot plot redraw is about 6 ms at 1x and 14 ms at 2x device pixel ratio.
+
+## Data model (`app.js`)
+
+Persisted state `S`:
+
+- `folders`: `[{path, tree}]` (only paths are saved; trees are rescanned on load). `collapsed`: folder paths collapsed in the tree. `active`: path of the active sample.
+- `plots`: `{id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr}`.
+  - `gx…gh` are position and size in 20 px grid units (`U`).
+  - `sample` is `null` (follow the active sample) or a file path (pinned).
+  - `pop` is a gate id or `null` for All Events.
+  - `x`, `y` are parameter **names** (`$PnN`); `y == null` means histogram.
+  - `xs`, `ys` are `'lin' | 'log' | 'biex'`. `xr`, `yr` are axis ranges **in scale units**, or `null` for auto (computed once from the first sample shown, then kept so axes stay put when switching samples).
+- `gates`: `{id, sample, name, type, parent, x, y, xs, ys, color, g}`.
+  - `sample` is the file path the gate belongs to. **`id` is unique only within a sample.** Apply gating clones gates to other samples keeping the same `id`, so a plot with `pop: 'g3'` resolves to each sample's own `g3`. Look gates up with `gate(path, id)` and `gatesOf(path)`, never by id alone.
+  - `parent` is a gate id in the same sample, or `null`.
+  - `type` is `polygon | rect | ellipse | range` (range = 1-D gate on a histogram).
+  - Geometry `g` is stored **in the gate's own scale units** (`xs`, `ys` at the time it was drawn): polygon `{pts:[[x,y]…]}`, rect `{x0,y0,x1,y1}`, ellipse `{cx,cy,rx,ry}` (axis-aligned), range `{x0,x1}`. Membership is always tested in the gate's own scale, so changing a plot's axis scale never changes counts; the outline is re-projected for drawing (`outlinePx` subdivides edges when scales differ).
+- `nextPlot`, `nextGate`: id counters. Workspace format version is `v: 2`; `init()` migrates v1 (gates without `sample`) by giving every file in the tree a copy.
+
+Runtime only:
+
+- `samples`: `Map(path → {state:'loading'|'ok'|'error', path, n, params, cols, pidx, kv, tc, masks, counts})`. `cols` is one `Float32Array` per parameter; `tc` caches transformed columns per scale; `masks` / `counts` cache per-gate membership (`Uint8Array`) and are invalidated by `invalidate(gate)` for that gate and its descendants. At most 60 samples are kept (`evict`).
+- `sel` is the selected **gate object** (not an id). `applyMode` is `{src, checked:Set}` while choosing Apply gating targets. `draw` and `drag` hold in-progress pointer interactions.
+
+## Code map (`app.js`, top to bottom)
+
+- Scales: `T` (forward) and `INV`. Log floors at 1 so non-positive events sit on the axis edge where a gate can still include them. Biex is `asinh(v/150)/ln10`, not true logicle.
+- `parseFCS`: handles F, D and I data types, both byte orders, doubled-delimiter escapes, `$PnE` log amplification for integer data. Only the Attune float files have been tested.
+- `sampleOf` (lazy fetch + parse), `tcol`, `autoRange`.
+- Gates: `gatesOf`, `gate`, `descendants`, `invalidate`, `maskFor`, `countOf`, `computeMask`, `shownGates(plot)` (gates of the plot's sample whose parent is the plot's population and whose parameters match the plot's axes in the same order).
+- Coordinates: `u2p` / `p2u` (plot scale units ↔ canvas px), `g2p` / `p2g` (gate units ↔ px, converting scale when they differ), `defPts` / `setDef` (points that define a gate, used for moving), `handles` / `setHandle` (resize handles).
+- `gateChanged`, `deleteGate`, `applyGating`.
+- Drawing: `renderBase` (events + axes on the `base` canvas; density = counts per device pixel, 3-pass box blur, log colour map `LUT`), `renderOverlay` (gates, labels, handles, in-progress shape on the `ov` canvas), `ticks`, `drawAxes`.
+- `refresh(base)`: the only way to redraw. `refresh()` redraws overlays and the Populations panel; `refresh([plotIds])` or `refresh(true)` also redraws those plots' events. Batched in one `requestAnimationFrame`.
+- Plot DOM: `makePlot`, `geom`, `axisButtons`, `findSpot`, `addPlot`, `defaultPlots`, `headers` (rebuilds every plot's sample and population menus; call it whenever gates, folders, the active sample or a plot's sample change).
+- `axisPopover`: parameter list, Linear/Log/Biex, range, Auto.
+- Pointer handling on the overlay canvas: `onDown`, `onMove`, `onUp`, `onDbl`, `hitGate`, `finishPolygon`, `newGate`, `commitGate`, `rename`, `setTool`.
+- Side panels: `renderTree` (also builds `fileOrder` / `fileInfo` and the Apply gating checkbox mode), `setActive`, `addFolder`, `removeFolder`, `renderPops`, `markGated`.
+- Folder dialog (`browse`), toolbar, keyboard shortcuts (V/P/R/E tools, Esc, Delete, Up/Down to step through samples), `save` (debounced 500 ms), `init`.
+
+## Behaviours worth knowing before you change them
+
+- Display names strip the folder name prefix from file names (`260710_RAMOS_AD_unstim_kinetics.fcs` in folder `260710_RAMOS_AD` shows as `unstim_kinetics`).
+- If a plot's population does not exist in the sample it is showing, the plot says so rather than falling back to All Events.
+- Apply gating **replaces** the targets' existing gates. Copies are independent afterwards. The user was told this and has not objected, but has not explicitly confirmed it either.
+- New gate names are the lowest unused `Pn` within the sample.
+- Double-click inside a gate opens a new plot of that population; double-click a gate label or a Populations row renames.
+- Deleting a gate deletes its descendants and moves plots that showed them up to the parent.
+- Gates of a removed folder stay in the workspace file (harmless, and they come back if the folder is re-added).
+
+## Known gaps and candidate next steps
+
+Offered to the user, not yet requested. The first two were suggested as most useful for their kinetics files; they had not chosen when the handoff happened.
+
+1. Derived ratio parameter (for example FuraRed bound / unbound) plotted against Time.
+2. Statistics: median / MFI per population, and a table across all samples with CSV export.
+3. Compensation from `$SPILLOVER`.
+4. Rotatable ellipses; quadrant gates.
+5. Overlaying several samples in one histogram.
+6. Per-plot dot size (baseline files have only about 1,000 events and look sparse).
+7. Wheel zoom / drag pan on axes; true logicle scale.
+8. Import of FlowJo `.wsp` gates (a workspace file sits in `~/flow`).
+
+Smaller rough edges: no hover cursor feedback over gates or handles; axis-swapped plots do not show a gate drawn with the axes the other way round; the Populations panel is rebuilt on every frame during a drag; no undo.
+
+## How to test
+
+There is no test suite in the repo yet. The approach that worked: start the server, drive the page with Playwright (Chromium), and call the page's own globals from `page.evaluate` (`S`, `samples`, `gatesOf`, `countOf`, `addFolder('/path')`, `renderBase`). Check gate counts against an independent calculation, for example numpy reading the float32 block at offset 8192 with shape `(-1, 21)` for these Attune files. Adding a small scripted smoke test along those lines to the repo would be a good early step. You, unlike the previous session, can also just open the page on riga and try it.
+
+## Working conventions
+
+- UI text is plain sentence case; no emoji; errors say what happened and what to do.
+- Keep `README.md` in step with behaviour changes; it is what the user reads.
+- Do not touch `~/flow` contents or the other apps under `~/Code`.

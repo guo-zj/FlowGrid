@@ -1,0 +1,1017 @@
+'use strict';
+/* FlowGrid: FCS parsing, gating and drawing all happen here in the browser. */
+
+const $ = s => document.querySelector(s);
+const U = 20, PAD = 10, ML = 58, MR = 18, MT = 10, MB = 44, HEAD = 26;
+const LN10 = Math.LN10, COF = 150;
+// Log floors at 1 so non-positive events pile up on the axis, where a gate can still reach them.
+const T = { lin: v => v, log: v => Math.log10(v > 1 ? v : 1), biex: v => Math.asinh(v / COF) / LN10 };
+const INV = { lin: u => u, log: u => Math.pow(10, u), biex: u => COF * Math.sinh(u * LN10) };
+const COLORS = ['#d1362b', '#1f77d0', '#1e9e58', '#b3579f', '#d98a14', '#0f9aa8', '#7a5cd6', '#6b7a1f'];
+
+const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], nextPlot: 1, nextGate: 1 };
+let tool = 'pointer', sel = null, focusId = null, draw = null, drag = null;   // sel is the selected gate object
+let applyMode = null;        // while choosing targets for "Apply gating": {src, checked:Set}
+const samples = new Map();   // path -> {state:'loading'|'ok'|'error', ...}
+let fileOrder = [];          // every file path, in tree order
+const fileInfo = new Map();  // path -> {name, root}
+
+async function api(url, opt) {
+  const r = await fetch(url, opt);
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error; } catch (e) {} throw new Error(m); }
+  return r;
+}
+
+/* ---------------- FCS ---------------- */
+function parseFCS(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf);
+  const ascii = (a, b) => { let s = ''; for (let i = a; i < b; i++) s += String.fromCharCode(u8[i]); return s; };
+  if (ascii(0, 3) !== 'FCS') throw new Error('Not an FCS file');
+  const num = i => parseInt(ascii(10 + 8 * i, 18 + 8 * i), 10) || 0;
+  const ts = num(0), te = num(1);
+  let ds = num(2), de = num(3);
+  const delim = u8[ts], toks = [];
+  let cur = '';
+  for (let i = ts + 1; i <= te; i++) {
+    const c = u8[i];
+    if (c === delim) {
+      if (i + 1 <= te && u8[i + 1] === delim) { cur += String.fromCharCode(c); i++; }
+      else { toks.push(cur); cur = ''; }
+    } else cur += String.fromCharCode(c);
+  }
+  if (cur) toks.push(cur);
+  const kv = {};
+  for (let i = 0; i + 1 < toks.length; i += 2) kv[toks[i].trim().toUpperCase()] = toks[i + 1].trim();
+  if (!ds) ds = parseInt(kv['$BEGINDATA'], 10) || 0;
+  if (!de) de = parseInt(kv['$ENDDATA'], 10) || 0;
+  const nPar = parseInt(kv['$PAR'], 10), type = (kv['$DATATYPE'] || 'F').toUpperCase();
+  let n = parseInt(kv['$TOT'], 10);
+  const little = !(kv['$BYTEORD'] || '1,2,3,4').startsWith('4');
+  const params = [], bytes = [];
+  for (let i = 1; i <= nPar; i++) {
+    const name = kv['$P' + i + 'N'] || ('P' + i), label = kv['$P' + i + 'S'] || '';
+    const e = (kv['$P' + i + 'E'] || '0,0').split(',').map(Number);
+    params.push({ name, label: label && label !== name ? label : '', range: parseFloat(kv['$P' + i + 'R']) || 0, e });
+    bytes.push((parseInt(kv['$P' + i + 'B'], 10) || 32) / 8);
+  }
+  const rowBytes = bytes.reduce((a, b) => a + b, 0);
+  if (!(n >= 0)) n = Math.floor((de - ds + 1) / rowBytes);
+  n = Math.max(0, Math.min(n, Math.floor((buf.byteLength - ds) / rowBytes)));
+  const cols = params.map(() => new Float32Array(n));
+  let off = ds;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < nPar; j++) {
+      const b = bytes[j];
+      let v;
+      if (type === 'F') v = dv.getFloat32(off, little);
+      else if (type === 'D') v = dv.getFloat64(off, little);
+      else if (type === 'I') {
+        v = b === 1 ? dv.getUint8(off) : b === 2 ? dv.getUint16(off, little) : dv.getUint32(off, little);
+        const p = params[j];
+        if (p.range > 0 && Number.isInteger(Math.log2(p.range))) v = v % p.range;
+        if (p.e[0] > 0) v = Math.pow(10, p.e[0] * v / p.range) * (p.e[1] || 1);
+      } else throw new Error('Unsupported $DATATYPE ' + type);
+      cols[j][i] = v;
+      off += b;
+    }
+  }
+  const pidx = new Map();
+  params.forEach((p, i) => pidx.set(p.name, i));
+  return { n, params, cols, pidx, kv, tc: new Map(), masks: new Map(), counts: new Map() };
+}
+
+function sampleOf(path) {
+  if (!path) return null;
+  let s = samples.get(path);
+  if (!s) {
+    s = { state: 'loading', path };
+    samples.set(path, s);
+    api('/api/fcs?path=' + encodeURIComponent(path)).then(r => r.arrayBuffer()).then(buf => {
+      Object.assign(s, parseFCS(buf), { state: 'ok' });
+      evict();
+      if (path === S.active && !S.plots.length) defaultPlots();
+      refresh(true);
+    }).catch(e => { s.state = 'error'; s.error = e.message; refresh(true); });
+  }
+  return s;
+}
+function evict() {
+  if (samples.size <= 60) return;
+  const keep = new Set([S.active, ...S.plots.map(p => p.sample)]);
+  for (const k of samples.keys()) { if (samples.size <= 60) break; if (!keep.has(k)) samples.delete(k); }
+}
+const plotPath = p => p.sample || S.active;
+const shortName = (name, dir) => { name = name.replace(/\.fcs$/i, ''); return dir && name.startsWith(dir + '_') && name.length > dir.length + 1 ? name.slice(dir.length + 1) : name; };
+const baseName = path => { const f = fileInfo.get(path); return f ? f.short : path.split('/').pop().replace(/\.fcs$/i, ''); };
+const paramText = pr => pr.label ? pr.label + ' (' + pr.name + ')' : pr.name;
+const defaultScale = name => /^(fsc|ssc|time|event|imageflag)|-w$/i.test(name) ? 'lin' : 'log';
+
+function tcol(s, pi, sc) {
+  if (sc === 'lin') return s.cols[pi];
+  const k = pi + sc;
+  let a = s.tc.get(k);
+  if (!a) { const c = s.cols[pi], f = T[sc]; a = new Float32Array(s.n); for (let i = 0; i < s.n; i++) a[i] = f(c[i]); s.tc.set(k, a); }
+  return a;
+}
+
+function autoRange(s, pi, sc) {
+  const col = s.cols[pi], step = Math.max(1, Math.floor(s.n / 8000)), a = [];
+  for (let i = 0; i < s.n; i += step) a.push(col[i]);
+  a.sort((x, y) => x - y);
+  if (!a.length) return sc === 'lin' ? [0, 1] : [0, 6];
+  const q = f => a[Math.min(a.length - 1, Math.floor(f * a.length))], mn = a[0], mx = a[a.length - 1];
+  if (sc === 'lin') {
+    let lo = Math.min(0, q(0.005)), hi = q(0.999) * 1.08;
+    if (/^(time|event)/i.test(s.params[pi].name)) { lo = mn; hi = mx; }
+    if (!(hi > lo)) hi = lo + 1;
+    return [lo, hi];
+  }
+  if (sc === 'log') {
+    const pos = a.filter(v => v >= 1);
+    let lo = pos.length ? Math.max(0, Math.floor(Math.log10(pos[Math.floor(pos.length * 0.005)]))) : 0;
+    let hi = mx > 1 ? Math.log10(mx) + 0.04 : lo + 1;
+    if (hi < lo + 1) hi = lo + 1;
+    return [lo, hi];
+  }
+  const lo = T.biex(Math.min(q(0.002), -100)), hi = T.biex(Math.max(mx, 1000)) * 1.03;
+  return [lo, hi];
+}
+
+/* ---------------- gates ---------------- */
+// Every gate belongs to one FCS file (g.sample). "Apply gating" copies keep the same id,
+// so a plot showing population g3 finds each sample's own g3.
+const gatesOf = path => S.gates.filter(g => g.sample === path);
+const gate = (path, id) => id == null ? undefined : S.gates.find(g => g.sample === path && g.id === id);
+function descendants(g) {
+  const out = [g.id];
+  for (let i = 0; i < out.length; i++) S.gates.forEach(x => { if (x.sample === g.sample && x.parent === out[i]) out.push(x.id); });
+  return out;
+}
+function invalidate(g) {
+  const ids = descendants(g), s = samples.get(g.sample);
+  if (s && s.state === 'ok') ids.forEach(i => { s.masks.delete(i); s.counts.delete(i); });
+  return ids;
+}
+function maskFor(s, id) {
+  if (id == null) return null;
+  let m = s.masks.get(id);
+  if (m) return m;
+  const g = gate(s.path, id);
+  if (!g) return null;
+  m = computeMask(s, g);
+  let c = 0;
+  for (let i = 0; i < m.length; i++) c += m[i];
+  s.masks.set(id, m); s.counts.set(id, c);
+  return m;
+}
+function countOf(s, id) {
+  if (id == null || !gate(s.path, id)) return s.n;
+  maskFor(s, id);
+  return s.counts.get(id);
+}
+function computeMask(s, g) {
+  const n = s.n, m = new Uint8Array(n), par = maskFor(s, g.parent);
+  const xi = s.pidx.get(g.x);
+  if (xi == null) return m;
+  const X = tcol(s, xi, g.xs), q = g.g;
+  if (g.type === 'range') {
+    const lo = Math.min(q.x0, q.x1), hi = Math.max(q.x0, q.x1);
+    for (let i = 0; i < n; i++) if ((!par || par[i]) && X[i] >= lo && X[i] <= hi) m[i] = 1;
+    return m;
+  }
+  const yi = s.pidx.get(g.y);
+  if (yi == null) return m;
+  const Y = tcol(s, yi, g.ys);
+  if (g.type === 'rect') {
+    const x0 = Math.min(q.x0, q.x1), x1 = Math.max(q.x0, q.x1), y0 = Math.min(q.y0, q.y1), y1 = Math.max(q.y0, q.y1);
+    for (let i = 0; i < n; i++) if ((!par || par[i]) && X[i] >= x0 && X[i] <= x1 && Y[i] >= y0 && Y[i] <= y1) m[i] = 1;
+  } else if (g.type === 'ellipse') {
+    const ix = 1 / (q.rx || 1e-9), iy = 1 / (q.ry || 1e-9);
+    for (let i = 0; i < n; i++) {
+      if (par && !par[i]) continue;
+      const a = (X[i] - q.cx) * ix, b = (Y[i] - q.cy) * iy;
+      if (a * a + b * b <= 1) m[i] = 1;
+    }
+  } else {
+    const pts = q.pts, k = pts.length;
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const [a, b] of pts) { if (a < x0) x0 = a; if (a > x1) x1 = a; if (b < y0) y0 = b; if (b > y1) y1 = b; }
+    for (let i = 0; i < n; i++) {
+      if (par && !par[i]) continue;
+      const x = X[i], y = Y[i];
+      if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+      let inside = false;
+      for (let a = 0, b = k - 1; a < k; b = a++) {
+        const ya = pts[a][1], yb = pts[b][1];
+        if ((ya > y) !== (yb > y) && x < (pts[b][0] - pts[a][0]) * (y - ya) / (yb - ya) + pts[a][0]) inside = !inside;
+      }
+      if (inside) m[i] = 1;
+    }
+  }
+  return m;
+}
+const shownGates = p => gatesOf(plotPath(p)).filter(g => (g.parent || null) === (p.pop || null) && g.x === p.x &&
+  (p.y == null ? g.type === 'range' : g.type !== 'range' && g.y === p.y));
+
+/* coordinate helpers: u = axis units of a plot, g = gate's own units, px = canvas pixels */
+const cv = (v, from, to) => from === to ? v : T[to](INV[from](v));
+function u2p(p, [a, b]) {
+  const L = p.L;
+  return [ML + (a - p.xr[0]) / (p.xr[1] - p.xr[0]) * L.pw, p.y == null ? MT + L.ph / 2 : MT + L.ph - (b - p.yr[0]) / (p.yr[1] - p.yr[0]) * L.ph];
+}
+function p2u(p, [x, y]) {
+  const L = p.L;
+  return [p.xr[0] + (x - ML) / L.pw * (p.xr[1] - p.xr[0]), p.y == null ? 0 : p.yr[0] + (MT + L.ph - y) / L.ph * (p.yr[1] - p.yr[0])];
+}
+const g2p = (g, p, [a, b]) => u2p(p, [cv(a, g.xs, p.xs), p.y == null ? 0 : cv(b, g.ys, p.ys)]);
+function p2g(g, p, px) { const u = p2u(p, px); return [cv(u[0], p.xs, g.xs), p.y == null ? 0 : cv(u[1], p.ys, g.ys)]; }
+
+function defPts(g) {
+  const q = g.g;
+  if (g.type === 'polygon') return q.pts.map(a => a.slice());
+  if (g.type === 'rect') return [[q.x0, q.y0], [q.x1, q.y1]];
+  if (g.type === 'ellipse') return [[q.cx, q.cy]];
+  return [[q.x0, 0], [q.x1, 0]];
+}
+function setDef(g, a) {
+  const q = g.g;
+  if (g.type === 'polygon') q.pts = a;
+  else if (g.type === 'rect') { [q.x0, q.y0] = a[0]; [q.x1, q.y1] = a[1]; }
+  else if (g.type === 'ellipse') { [q.cx, q.cy] = a[0]; }
+  else { q.x0 = a[0][0]; q.x1 = a[1][0]; }
+}
+function handles(g) {
+  const q = g.g;
+  if (g.type === 'polygon') return q.pts;
+  if (g.type === 'rect') return [[q.x0, q.y0], [q.x1, q.y0], [q.x1, q.y1], [q.x0, q.y1]];
+  if (g.type === 'ellipse') return [[q.cx + q.rx, q.cy], [q.cx - q.rx, q.cy], [q.cx, q.cy + q.ry], [q.cx, q.cy - q.ry]];
+  return [[q.x0, 0], [q.x1, 0]];
+}
+function setHandle(g, i, [a, b]) {
+  const q = g.g;
+  if (g.type === 'polygon') q.pts[i] = [a, b];
+  else if (g.type === 'rect') { if (i === 0 || i === 3) q.x0 = a; else q.x1 = a; if (i < 2) q.y0 = b; else q.y1 = b; }
+  else if (g.type === 'ellipse') { if (i < 2) q.rx = Math.max(1e-6, Math.abs(a - q.cx)); else q.ry = Math.max(1e-6, Math.abs(b - q.cy)); }
+  else if (i === 0) q.x0 = a; else q.x1 = a;
+}
+function outlinePx(g, p) {
+  const q = g.g;
+  let pts;
+  if (g.type === 'polygon') pts = q.pts;
+  else if (g.type === 'rect') pts = [[q.x0, q.y0], [q.x1, q.y0], [q.x1, q.y1], [q.x0, q.y1]];
+  else { pts = []; for (let i = 0; i < 64; i++) { const t = i / 64 * 2 * Math.PI; pts.push([q.cx + q.rx * Math.cos(t), q.cy + q.ry * Math.sin(t)]); } }
+  if (g.type !== 'ellipse' && (g.xs !== p.xs || g.ys !== p.ys)) {
+    const d = [];
+    pts.forEach((a, i) => { const b = pts[(i + 1) % pts.length]; for (let k = 0; k < 16; k++) d.push([a[0] + (b[0] - a[0]) * k / 16, a[1] + (b[1] - a[1]) * k / 16]); });
+    pts = d;
+  }
+  return pts.map(a => g2p(g, p, a));
+}
+function inPoly(pts, x, y) {
+  let c = false;
+  for (let a = 0, b = pts.length - 1; a < pts.length; b = a++)
+    if ((pts[a][1] > y) !== (pts[b][1] > y) && x < (pts[b][0] - pts[a][0]) * (y - pts[a][1]) / (pts[b][1] - pts[a][1]) + pts[a][0]) c = !c;
+  return c;
+}
+
+function gateChanged(g) {
+  const ids = new Set(invalidate(g));
+  refresh(S.plots.filter(p => plotPath(p) === g.sample && ids.has(p.pop)).map(p => p.id));
+  save();
+}
+function deleteGate(g) {
+  const ids = new Set(invalidate(g));
+  S.plots.forEach(p => { if (plotPath(p) === g.sample && ids.has(p.pop)) p.pop = g.parent || null; });
+  S.gates = S.gates.filter(x => !(x.sample === g.sample && ids.has(x.id)));
+  if (sel && sel.sample === g.sample && ids.has(sel.id)) sel = null;
+  headers(); refresh(true); save();
+}
+function applyGating(src, targets) {
+  const from = gatesOf(src);
+  S.gates = S.gates.filter(g => !targets.includes(g.sample));
+  for (const t of targets) {
+    from.forEach(g => S.gates.push(Object.assign(JSON.parse(JSON.stringify(g)), { sample: t })));
+    const s = samples.get(t);
+    if (s && s.state === 'ok') { s.masks.clear(); s.counts.clear(); }
+  }
+  if (sel && targets.includes(sel.sample)) sel = null;
+}
+
+/* ---------------- drawing ---------------- */
+const LUT = (() => {
+  const stops = [[36, 52, 140], [38, 120, 214], [40, 190, 190], [120, 212, 90], [246, 224, 60], [245, 140, 42], [214, 38, 30]];
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255 * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(t)), f = t - k;
+    for (let c = 0; c < 3; c++) lut[i * 3 + c] = Math.round(stops[k][c] + (stops[k + 1][c] - stops[k][c]) * f);
+  }
+  return lut;
+})();
+const tmp = document.createElement('canvas');
+
+// Three box-blur passes (running sums), close to a Gaussian of sigma ~ R.
+function blur(src, w, h, R) {
+  let a = Float32Array.from(src), b = new Float32Array(w * h);
+  const inv = 1 / (2 * R + 1);
+  for (let pass = 0; pass < 3; pass++) {
+    for (let y = 0; y < h; y++) {
+      const o = y * w;
+      let acc = 0;
+      for (let x = 0; x <= R && x < w; x++) acc += a[o + x];
+      for (let x = 0; x < w; x++) {
+        b[o + x] = acc * inv;
+        if (x + R + 1 < w) acc += a[o + x + R + 1];
+        if (x - R >= 0) acc -= a[o + x - R];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let y = 0; y <= R && y < h; y++) acc += b[y * w + x];
+      for (let y = 0; y < h; y++) {
+        a[y * w + x] = acc * inv;
+        if (y + R + 1 < h) acc += b[(y + R + 1) * w + x];
+        if (y - R >= 0) acc -= b[(y - R) * w + x];
+      }
+    }
+  }
+  return a;
+}
+function fmtLin(v) {
+  const a = Math.abs(v), f = x => String(+x.toPrecision(3));
+  if (a >= 1e6) return f(v / 1e6) + 'M';
+  if (a >= 1e3) return f(v / 1e3) + 'K';
+  return f(v);
+}
+function ticks(sc, lo, hi) {
+  const major = [], minor = [];
+  if (sc === 'lin') {
+    const raw = (hi - lo) / 5, mag = Math.pow(10, Math.floor(Math.log10(raw))), r = raw / mag;
+    const step = (r < 1.5 ? 1 : r < 3.5 ? 2 : r < 7.5 ? 5 : 10) * mag;
+    for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) major.push({ u: v, t: fmtLin(Math.abs(v) < step * 1e-6 ? 0 : v) });
+  } else if (sc === 'log') {
+    for (let k = Math.floor(lo); k <= Math.ceil(hi); k++) {
+      if (k >= lo - 1e-9 && k <= hi + 1e-9) major.push({ u: k, e: k });
+      for (let m = 2; m < 10; m++) { const u = k + Math.log10(m); if (u > lo && u < hi) minor.push(u); }
+    }
+  } else {
+    const add = (v, lab) => { const u = T.biex(v); if (u >= lo - 1e-9 && u <= hi + 1e-9) major.push(Object.assign({ u }, lab)); };
+    add(0, { t: '0' });
+    for (let k = 3; k <= 8; k++) { add(Math.pow(10, k), { e: k }); add(-Math.pow(10, k), { e: k, neg: true }); }
+    for (let k = 2; k <= 7; k++) for (let m = 2; m < 10; m++) for (const sg of [1, -1]) { const u = T.biex(sg * m * Math.pow(10, k)); if (u > lo && u < hi) minor.push(u); }
+  }
+  return { major, minor };
+}
+function tickLabel(ctx, tk, x, y, align) {
+  ctx.font = '11px system-ui, sans-serif';
+  if (tk.t != null) { ctx.textAlign = align; ctx.fillText(tk.t, x, y); return; }
+  const base = (tk.neg ? '−10' : '10'), ex = String(tk.e);
+  const wb = ctx.measureText(base).width;
+  ctx.font = '8.5px system-ui, sans-serif';
+  const we = ctx.measureText(ex).width, w = wb + we;
+  const x0 = align === 'center' ? x - w / 2 : x - w;
+  ctx.textAlign = 'left';
+  ctx.fillText(ex, x0 + wb, y - 5);
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillText(base, x0, y);
+}
+function drawAxes(ctx, p, yTicks) {
+  const { pw, ph } = p.L;
+  ctx.strokeStyle = '#4b5663'; ctx.fillStyle = '#2b3540'; ctx.lineWidth = 1; ctx.textBaseline = 'middle';
+  ctx.strokeRect(ML + .5, MT + .5, pw, ph);
+  const tx = ticks(p.xs, p.xr[0], p.xr[1]);
+  const X = u => Math.round(ML + (u - p.xr[0]) / (p.xr[1] - p.xr[0]) * pw) + .5;
+  ctx.beginPath();
+  tx.minor.forEach(u => { ctx.moveTo(X(u), MT + ph); ctx.lineTo(X(u), MT + ph + 3); });
+  tx.major.forEach(tk => { ctx.moveTo(X(tk.u), MT + ph); ctx.lineTo(X(tk.u), MT + ph + 6); });
+  ctx.stroke();
+  let last = -1e9;
+  tx.major.forEach(tk => { const x = X(tk.u); if (x - last < 34) return; last = x; tickLabel(ctx, tk, x, MT + ph + 15, 'center'); });
+  const ty = yTicks || ticks(p.ys, p.yr[0], p.yr[1]), yr = yTicks ? [0, p.L.ymax] : p.yr;
+  const Y = u => Math.round(MT + ph - (u - yr[0]) / (yr[1] - yr[0]) * ph) + .5;
+  ctx.beginPath();
+  ty.minor.forEach(u => { ctx.moveTo(ML, Y(u)); ctx.lineTo(ML - 3, Y(u)); });
+  ty.major.forEach(tk => { ctx.moveTo(ML, Y(tk.u)); ctx.lineTo(ML - 6, Y(tk.u)); });
+  ctx.stroke();
+  last = 1e9;
+  ty.major.forEach(tk => { const y = Y(tk.u); if (last - y < 14) return; last = y; tickLabel(ctx, tk, ML - 9, y, 'right'); });
+}
+function message(p, text) {
+  const ctx = p.el.base.getContext('2d'), L = p.L;
+  ctx.fillStyle = '#66727f'; ctx.font = '12px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, L.w / 2, L.h / 2);
+  p.ok = false; p.el.n.textContent = '';
+}
+
+function renderBase(p) {
+  const L = p.L, ctx = p.el.base.getContext('2d'), dpr = L.dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, L.w, L.h);
+  const path = plotPath(p), s = sampleOf(path);
+  sampleLabel(p);
+  if (!s) return message(p, 'Select a sample in the tree');
+  if (s.state === 'loading') return message(p, 'Loading…');
+  if (s.state === 'error') return message(p, 'Could not read file: ' + s.error);
+  const xi = s.pidx.get(p.x), yi = p.y == null ? null : s.pidx.get(p.y);
+  axisButtons(p, s);
+  if (p.pop && !gate(path, p.pop)) return message(p, 'This population is not gated in this sample. Use Apply gating.');
+  if (xi == null || (p.y != null && yi == null)) return message(p, 'This sample has no parameter ' + (xi == null ? p.x : p.y));
+  if (!p.xr) p.xr = autoRange(s, xi, p.xs);
+  if (p.y != null && !p.yr) p.yr = autoRange(s, yi, p.ys);
+  const m = maskFor(s, p.pop), n = s.n, { pw, ph } = L;
+  const X = tcol(s, xi, p.xs), xlo = p.xr[0];
+  let shown = 0;
+  if (p.y == null) {
+    const nb = Math.max(16, Math.round(pw / 2)), h = new Float32Array(nb), sx = nb / (p.xr[1] - xlo);
+    for (let i = 0; i < n; i++) {
+      if (m && !m[i]) continue;
+      let b = Math.floor((X[i] - xlo) * sx);
+      if (!(b >= 0)) b = 0; else if (b >= nb) b = nb - 1;
+      h[b]++; shown++;
+    }
+    const sm = new Float32Array(nb);
+    let mx = 0;
+    for (let i = 0; i < nb; i++) { sm[i] = (h[i] * 2 + (i ? h[i - 1] : h[i]) + (i < nb - 1 ? h[i + 1] : h[i])) / 4; if (sm[i] > mx) mx = sm[i]; }
+    L.ymax = (mx || 1) * 1.1;
+    ctx.beginPath(); ctx.moveTo(ML, MT + ph);
+    for (let i = 0; i < nb; i++) { const y = MT + ph - sm[i] / L.ymax * ph; ctx.lineTo(ML + i / nb * pw, y); ctx.lineTo(ML + (i + 1) / nb * pw, y); }
+    ctx.lineTo(ML + pw, MT + ph); ctx.closePath();
+    ctx.fillStyle = '#b9d3ef'; ctx.fill(); ctx.strokeStyle = '#2f6fb5'; ctx.lineWidth = 1; ctx.stroke();
+    drawAxes(ctx, p, ticks('lin', 0, L.ymax));
+  } else {
+    const Y = tcol(s, yi, p.ys), ylo = p.yr[0];
+    // One bin per device pixel, so the plot is as sharp as the screen allows.
+    const r = Math.max(1, Math.min(3, Math.round(dpr)));
+    const bw = Math.max(1, Math.round(pw * r)), bh = Math.max(1, Math.round(ph * r));
+    const cnt = new Float32Array(bw * bh), sx = bw / (p.xr[1] - xlo), sy = bh / (p.yr[1] - ylo);
+    for (let i = 0; i < n; i++) {
+      if (m && !m[i]) continue;
+      let bx = Math.floor((X[i] - xlo) * sx), by = bh - 1 - Math.floor((Y[i] - ylo) * sy);
+      if (!(bx >= 0)) bx = 0; else if (bx >= bw) bx = bw - 1;
+      if (!(by >= 0)) by = 0; else if (by >= bh) by = bh - 1;
+      cnt[by * bw + bx]++; shown++;
+    }
+    const d = blur(cnt, bw, bh, 2 * r);
+    let dmax = 0;
+    for (let i = 0; i < d.length; i++) if (cnt[i] && d[i] > dmax) dmax = d[i];
+    const img = new ImageData(bw, bh), px = img.data, k = 255 / Math.log(1 + (dmax || 1));
+    const dot = r > 1 ? r : 1;   // on high-density screens each event still covers about one CSS pixel
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const i = y * bw + x;
+      if (!cnt[i]) continue;
+      const c = Math.min(255, Math.round(Math.log(1 + d[i]) * k)) * 3;
+      for (let dy = 0; dy < dot && y + dy < bh; dy++) for (let dx = 0; dx < dot && x + dx < bw; dx++) {
+        const j = (i + dy * bw + dx) * 4;
+        if (px[j + 3] && (dx || dy)) continue;
+        px[j] = LUT[c]; px[j + 1] = LUT[c + 1]; px[j + 2] = LUT[c + 2]; px[j + 3] = 255;
+      }
+    }
+    tmp.width = bw; tmp.height = bh;
+    tmp.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmp, 0, 0, bw, bh, ML, MT, pw, ph);
+    drawAxes(ctx, p);
+  }
+  p.ok = true;
+  p.el.n.textContent = shown.toLocaleString() + ' ev';
+}
+
+function renderOverlay(p) {
+  const L = p.L, ctx = p.el.ov.getContext('2d');
+  ctx.setTransform(L.dpr, 0, 0, L.dpr, 0, 0);
+  ctx.clearRect(0, 0, L.w, L.h);
+  p.labs = [];
+  if (!p.ok) return;
+  const s = samples.get(plotPath(p)), { pw, ph } = L;
+  for (const g of shownGates(p)) {
+    const on = g === sel;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(ML, MT, pw + 1, ph + 1); ctx.clip();
+    ctx.strokeStyle = g.color; ctx.lineWidth = on ? 2.5 : 1.5; ctx.fillStyle = g.color;
+    let bx, by;
+    if (g.type === 'range') {
+      const a = g2p(g, p, [g.g.x0, 0])[0], b = g2p(g, p, [g.g.x1, 0])[0], y = MT + 22;
+      ctx.globalAlpha = .08; ctx.fillRect(Math.min(a, b), MT, Math.abs(b - a), ph); ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.moveTo(a, MT); ctx.lineTo(a, MT + ph); ctx.moveTo(b, MT); ctx.lineTo(b, MT + ph); ctx.moveTo(a, y); ctx.lineTo(b, y); ctx.stroke();
+      bx = Math.min(a, b) + 3; by = MT + 3;
+    } else {
+      const o = outlinePx(g, p);
+      ctx.beginPath(); o.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.closePath();
+      ctx.globalAlpha = .07; ctx.fill(); ctx.globalAlpha = 1; ctx.stroke();
+      bx = Math.min(...o.map(q => q[0])); by = Math.min(...o.map(q => q[1])) - 18;
+    }
+    ctx.restore();
+    const c = countOf(s, g.id), par = countOf(s, g.parent);
+    const text = g.name + '  ' + c.toLocaleString() + ' (' + (par ? (100 * c / par).toFixed(1) : '0.0') + '%)';
+    ctx.font = '600 11px system-ui, sans-serif';
+    const w = ctx.measureText(text).width + 8;
+    bx = Math.max(ML + 2, Math.min(bx, ML + pw - w - 2)); by = Math.max(MT + 2, Math.min(by, MT + ph - 18));
+    ctx.fillStyle = 'rgba(255,255,255,.88)'; ctx.fillRect(bx, by, w, 16);
+    ctx.fillStyle = g.color; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + 4, by + 8.5);
+    p.labs.push({ g, x: bx, y: by, w, h: 16 });
+    if (on) for (const h of handles(g)) {
+      const [x, y] = g2p(g, p, h);
+      ctx.fillStyle = '#fff'; ctx.strokeStyle = g.color; ctx.lineWidth = 1.5;
+      ctx.fillRect(x - 3.5, y - 3.5, 7, 7); ctx.strokeRect(x - 3.5, y - 3.5, 7, 7);
+    }
+  }
+  if (draw && draw.pid === p.id) {
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    if (draw.type === 'polygon') { draw.pts.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.lineTo(draw.cur[0], draw.cur[1]); }
+    else if (draw.type === 'range') { ctx.rect(Math.min(draw.a[0], draw.b[0]), MT, Math.abs(draw.b[0] - draw.a[0]), ph); }
+    else if (draw.type === 'rect') ctx.rect(draw.a[0], draw.a[1], draw.b[0] - draw.a[0], draw.b[1] - draw.a[1]);
+    else ctx.ellipse((draw.a[0] + draw.b[0]) / 2, (draw.a[1] + draw.b[1]) / 2, Math.abs(draw.b[0] - draw.a[0]) / 2, Math.abs(draw.b[1] - draw.a[1]) / 2, 0, 0, 2 * Math.PI);
+    ctx.stroke(); ctx.setLineDash([]);
+    if (draw.type === 'polygon') { const f = draw.pts[0]; ctx.fillStyle = '#111'; ctx.fillRect(f[0] - 3, f[1] - 3, 6, 6); }
+  }
+}
+
+const dirty = new Set();
+let raf = 0;
+function refresh(base) {
+  if (base === true) S.plots.forEach(p => dirty.add(p.id)); else if (base) base.forEach(id => dirty.add(id));
+  if (!raf) raf = requestAnimationFrame(() => {
+    raf = 0;
+    S.plots.forEach(p => { if (dirty.has(p.id)) renderBase(p); });
+    dirty.clear();
+    S.plots.forEach(renderOverlay);
+    renderPops(); status();
+  });
+}
+
+/* ---------------- plot elements ---------------- */
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function makePlot(p) {
+  const root = el('div', 'plot'), head = el('div', 'phead'), body = el('div', 'pbody');
+  const sample = el('select', 'psample'), pop = el('select', 'ppop'), n = el('span', 'pn'), close = el('button', 'pclose', '×');
+  sample.title = 'Sample shown here. "(active)" follows the tree; pick a file to pin this plot to it.';
+  pop.title = 'Population shown in this plot'; close.title = 'Remove plot';
+  head.append(sample, pop, n, close);
+  const base = el('canvas', 'base'), ov = el('canvas', 'ov'), axx = el('button', 'ax axx'), axy = el('button', 'ax axy'), rs = el('div', 'presize');
+  body.append(base, ov, axx, axy);
+  root.append(head, body, rs);
+  p.el = { root, head, body, sample, pop, n, base, ov, axx, axy };
+  p.labs = [];
+  $('#grid').append(root);
+  sample.onchange = () => { p.sample = sample.value || null; headers(); refresh([p.id]); save(); };
+  pop.onchange = () => { p.pop = pop.value || null; refresh([p.id]); save(); };
+  close.onclick = () => { S.plots = S.plots.filter(x => x !== p); root.remove(); growGrid(); save(); };
+  axx.onclick = e => { e.stopPropagation(); axisPopover(p, 'x', axx); };
+  axy.onclick = e => { e.stopPropagation(); if (p.y != null) axisPopover(p, 'y', axy); };
+  root.addEventListener('pointerdown', () => focusPlot(p), true);
+  const dragBox = (handle, resize) => handle.addEventListener('pointerdown', e => {
+    if (e.target.closest('select,button')) return;
+    e.preventDefault(); handle.setPointerCapture(e.pointerId);
+    const x0 = e.clientX, y0 = e.clientY, g0 = [p.gx, p.gy, p.gw, p.gh];
+    const mv = ev => {
+      const dx = Math.round((ev.clientX - x0) / U), dy = Math.round((ev.clientY - y0) / U);
+      if (resize) { p.gw = Math.max(11, g0[2] + dx); p.gh = Math.max(10, g0[3] + dy); }
+      else { p.gx = Math.max(0, g0[0] + dx); p.gy = Math.max(0, g0[1] + dy); }
+      geom(p); if (resize) refresh([p.id]);
+    };
+    const up = () => { handle.removeEventListener('pointermove', mv); handle.removeEventListener('pointerup', up); growGrid(); save(); };
+    handle.addEventListener('pointermove', mv); handle.addEventListener('pointerup', up);
+  });
+  dragBox(head, false); dragBox(rs, true);
+  ov.addEventListener('pointerdown', e => onDown(p, e));
+  ov.addEventListener('pointermove', e => onMove(p, e));
+  ov.addEventListener('pointerup', e => onUp(p, e));
+  ov.addEventListener('dblclick', e => onDbl(p, e));
+  geom(p);
+}
+function geom(p) {
+  const r = p.el.root.style, dpr = window.devicePixelRatio || 1;
+  r.left = PAD + p.gx * U + 'px'; r.top = PAD + p.gy * U + 'px'; r.width = p.gw * U + 'px'; r.height = p.gh * U + 'px';
+  const w = p.gw * U - 2, h = p.gh * U - 2 - HEAD;
+  p.L = { w, h, pw: w - ML - MR, ph: h - MT - MB, dpr };
+  for (const c of [p.el.base, p.el.ov]) {
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+  }
+  p.el.axx.style.left = ML + p.L.pw / 2 + 'px'; p.el.axx.style.maxWidth = p.L.pw + 'px';
+  p.el.axy.style.top = MT + p.L.ph / 2 + 'px'; p.el.axy.style.maxHeight = p.L.ph + 'px';
+}
+function sampleLabel(p) { p.el.sample.options[0].textContent = S.active ? baseName(S.active) + ' (active)' : 'Active sample'; }
+function axisButtons(p, s) {
+  const lab = (name, sc) => {
+    const i = s.pidx.get(name), b = document.createDocumentFragment();
+    b.append(i == null ? name : paramText(s.params[i]));
+    b.append(el('small', '', sc));
+    return b;
+  };
+  p.el.axx.replaceChildren(lab(p.x, p.xs));
+  if (p.y == null) { p.el.axy.textContent = 'Count'; p.el.axy.classList.add('static'); }
+  else { p.el.axy.replaceChildren(lab(p.y, p.ys)); p.el.axy.classList.remove('static'); }
+}
+function growGrid() {
+  let w = 0, h = 0;
+  S.plots.forEach(p => { w = Math.max(w, (p.gx + p.gw) * U); h = Math.max(h, (p.gy + p.gh) * U); });
+  const g = $('#grid').style; g.width = w + 2 * PAD + 200 + 'px'; g.height = h + 2 * PAD + 200 + 'px';
+}
+function focusPlot(p) {
+  focusId = p.id;
+  S.plots.forEach(q => q.el.root.classList.toggle('focus', q === p));
+}
+function findSpot(gw, gh) {
+  const cols = Math.max(gw, Math.floor(($('#gridWrap').clientWidth - 2 * PAD) / U));
+  for (let gy = 0; ; gy++) for (let gx = 0; gx + gw <= cols; gx++)
+    if (!S.plots.some(p => gx < p.gx + p.gw && gx + gw > p.gx && gy < p.gy + p.gh && gy + gh > p.gy)) return [gx, gy];
+}
+function addPlot(kind, pop, x, y) {
+  const s = samples.get(S.active);
+  if (!s || s.state !== 'ok') { $('#status').textContent = 'Select a sample in the tree first.'; return null; }
+  const names = s.params.map(q => q.name), has = n => names.includes(n);
+  const fl = names.find(n => !/^(fsc|ssc|time|event|imageflag)/i.test(n)) || names[0];
+  if (!x) x = kind === 'hist' ? fl : has('FSC-A') ? 'FSC-A' : names[0];
+  if (kind !== 'hist' && !y) y = has('SSC-A') ? 'SSC-A' : names[Math.min(1, names.length - 1)];
+  const gw = 17, gh = 16, [gx, gy] = findSpot(gw, gh);
+  const p = { id: 'p' + S.nextPlot++, gx, gy, gw, gh, sample: null, pop: pop || null, x, y: kind === 'hist' ? null : y,
+    xs: defaultScale(x), ys: kind === 'hist' ? 'lin' : defaultScale(y), xr: null, yr: null };
+  S.plots.push(p); makePlot(p); headers(); growGrid(); focusPlot(p); refresh([p.id]); save();
+  p.el.root.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  return p;
+}
+function defaultPlots() {
+  const s = samples.get(S.active), has = n => s.pidx.has(n);
+  addPlot('dot');
+  if (has('FSC-A') && has('FSC-H')) addPlot('dot', null, 'FSC-A', 'FSC-H');
+}
+function headers() {
+  for (const p of S.plots) {
+    const a = p.el.sample; a.replaceChildren(new Option('Active sample', ''));
+    for (const f of S.folders) {
+      const og = el('optgroup'); og.label = f.tree.name;
+      fileOrder.filter(x => fileInfo.get(x).root === f.path).forEach(x => og.append(new Option(baseName(x), x)));
+      a.append(og);
+    }
+    if (p.sample && !fileInfo.has(p.sample)) p.sample = null;
+    a.value = p.sample || ''; sampleLabel(p);
+    const path = plotPath(p), gs = gatesOf(path), b = p.el.pop;
+    b.replaceChildren(new Option('All Events', ''));
+    (function walk(par, d) { gs.filter(g => (g.parent || null) === par).forEach(g => { b.append(new Option('\u00a0\u00a0'.repeat(d) + g.name, g.id)); walk(g.id, d + 1); }); })(null, 1);
+    if (p.pop && !gs.some(g => g.id === p.pop)) b.append(new Option('(not gated here)', p.pop));
+    b.value = p.pop || '';
+  }
+}
+
+/* ---------------- axis popover ---------------- */
+function closePop() { $('#pop').hidden = true; $('#pop').replaceChildren(); }
+function axisPopover(p, ax, anchor) {
+  const s = samples.get(plotPath(p)), pop = $('#pop');
+  if (!s || s.state !== 'ok') return;
+  const K = ax === 'x' ? { n: 'x', s: 'xs', r: 'xr' } : { n: 'y', s: 'ys', r: 'yr' };
+  const build = () => {
+    pop.replaceChildren();
+    const selp = el('select'); selp.size = Math.min(12, s.params.length);
+    s.params.forEach(q => selp.append(new Option(paramText(q), q.name)));
+    selp.value = p[K.n];
+    selp.onchange = () => { p[K.n] = selp.value; p[K.s] = defaultScale(selp.value); p[K.r] = null; apply(); };
+    const seg = el('div', 'seg');
+    [['lin', 'Linear'], ['log', 'Log'], ['biex', 'Biex']].forEach(([k, t]) => {
+      const b = el('button', p[K.s] === k ? 'on' : '', t); b.type = 'button';
+      b.onclick = () => { p[K.r] = null; p[K.s] = k; apply(); };
+      seg.append(b);
+    });
+    const rng = el('div', 'rng'), lo = el('input'), hi = el('input'), auto = el('button', '', 'Auto'); auto.type = 'button';
+    const r = p[K.r];
+    if (r) { lo.value = +INV[p[K.s]](r[0]).toPrecision(4); hi.value = +INV[p[K.s]](r[1]).toPrecision(4); }
+    const setR = () => {
+      const a = parseFloat(lo.value), b = parseFloat(hi.value);
+      if (!isFinite(a) || !isFinite(b)) return;
+      const u = [T[p[K.s]](a), T[p[K.s]](b)];
+      if (u[1] > u[0]) { p[K.r] = u; refresh([p.id]); save(); }
+    };
+    lo.onchange = hi.onchange = setR;
+    lo.setAttribute('aria-label', 'Axis minimum'); hi.setAttribute('aria-label', 'Axis maximum');
+    auto.onclick = () => { p[K.r] = null; apply(); };
+    rng.append(lo, el('span', '', 'to'), hi, auto);
+    pop.append(el('label', '', 'Parameter'), selp, seg, el('label', '', 'Axis range'), rng);
+  };
+  const apply = () => { refresh([p.id]); save(); requestAnimationFrame(() => requestAnimationFrame(build)); };
+  build();
+  pop.hidden = false;
+  const a = anchor.getBoundingClientRect(), w = 250, h = pop.offsetHeight;
+  pop.style.left = Math.max(4, Math.min(window.innerWidth - w - 4, ax === 'x' ? a.left + a.width / 2 - w / 2 : a.right + 6)) + 'px';
+  pop.style.top = Math.max(4, Math.min(window.innerHeight - h - 4, ax === 'x' ? (a.bottom + 6 + h < window.innerHeight ? a.bottom + 6 : a.top - h - 6) : a.top)) + 'px';
+}
+document.addEventListener('pointerdown', e => { if (!$('#pop').hidden && !e.target.closest('#pop')) closePop(); }, true);
+
+/* ---------------- pointer interaction on plots ---------------- */
+function pos(p, e, clamp) {
+  const r = p.el.ov.getBoundingClientRect();
+  let x = e.clientX - r.left, y = e.clientY - r.top;
+  if (clamp) { x = Math.max(ML, Math.min(ML + p.L.pw, x)); y = Math.max(MT, Math.min(MT + p.L.ph, y)); }
+  return [x, y];
+}
+function hitGate(p, [x, y]) {
+  const lab = p.labs.find(l => x >= l.x && x <= l.x + l.w && y >= l.y && y <= l.y + l.h);
+  if (lab) return { g: lab.g, label: true };
+  let best = null, area = Infinity;
+  for (const g of shownGates(p)) {
+    let a, hit;
+    if (g.type === 'range') {
+      const x0 = g2p(g, p, [g.g.x0, 0])[0], x1 = g2p(g, p, [g.g.x1, 0])[0];
+      hit = x >= Math.min(x0, x1) - 4 && x <= Math.max(x0, x1) + 4; a = Math.abs(x1 - x0);
+    } else {
+      const o = outlinePx(g, p), xs = o.map(q => q[0]), ys = o.map(q => q[1]);
+      hit = inPoly(o, x, y); a = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+    }
+    if (hit && a < area) { best = g; area = a; }
+  }
+  return best ? { g: best } : null;
+}
+function onDown(p, e) {
+  if (e.button !== 0 || !p.ok) return;
+  if (tool !== 'pointer') {
+    const q = pos(p, e, true);
+    if (p.y == null) { draw = { pid: p.id, type: 'range', a: q, b: q }; p.el.ov.setPointerCapture(e.pointerId); }
+    else if (tool === 'polygon') {
+      if (!draw || draw.pid !== p.id) draw = { pid: p.id, type: 'polygon', pts: [q], cur: q };
+      else if (draw.pts.length >= 3 && Math.hypot(q[0] - draw.pts[0][0], q[1] - draw.pts[0][1]) < 8) return finishPolygon(p);
+      else draw.pts.push(q);
+    } else { draw = { pid: p.id, type: tool, a: q, b: q }; p.el.ov.setPointerCapture(e.pointerId); }
+    return refresh();
+  }
+  const q = pos(p, e), cur = sel && shownGates(p).includes(sel) ? sel : null;
+  if (cur) {
+    const i = handles(cur).findIndex(h => { const c = g2p(cur, p, h); return Math.hypot(c[0] - q[0], c[1] - q[1]) < 7; });
+    if (i >= 0) { drag = { g: cur, i }; p.el.ov.setPointerCapture(e.pointerId); return; }
+  }
+  const hit = hitGate(p, q);
+  sel = hit ? hit.g : null;
+  if (hit) { drag = { g: hit.g, start: q, px: defPts(hit.g).map(a => g2p(hit.g, p, a)), moved: false }; p.el.ov.setPointerCapture(e.pointerId); }
+  refresh();
+}
+function onMove(p, e) {
+  if (draw && draw.pid === p.id) {
+    const q = pos(p, e, true);
+    if (draw.type === 'polygon') draw.cur = q; else if (e.buttons) draw.b = q;
+    return refresh();
+  }
+  if (!drag || !e.buttons) return;
+  const g = drag.g;
+  if (drag.i != null) setHandle(g, drag.i, p2g(g, p, pos(p, e, true)));
+  else {
+    const q = pos(p, e), dx = q[0] - drag.start[0], dy = q[1] - drag.start[1];
+    if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+    drag.moved = true;
+    setDef(g, drag.px.map(a => p2g(g, p, [a[0] + dx, a[1] + dy])));
+  }
+  gateChanged(g);
+}
+function onUp(p, e) {
+  drag = null;
+  if (!draw || draw.pid !== p.id || draw.type === 'polygon') return;
+  const { a, b, type } = draw;
+  draw = null;
+  if (Math.abs(b[0] - a[0]) < 4 || (type !== 'range' && Math.abs(b[1] - a[1]) < 4)) return refresh();
+  const g = newGate(p, type), A = p2g(g, p, a), B = p2g(g, p, b);
+  if (type === 'range') g.g = { x0: Math.min(A[0], B[0]), x1: Math.max(A[0], B[0]) };
+  else if (type === 'rect') g.g = { x0: Math.min(A[0], B[0]), y0: Math.min(A[1], B[1]), x1: Math.max(A[0], B[0]), y1: Math.max(A[1], B[1]) };
+  else g.g = { cx: (A[0] + B[0]) / 2, cy: (A[1] + B[1]) / 2, rx: Math.abs(B[0] - A[0]) / 2, ry: Math.abs(B[1] - A[1]) / 2 };
+  commitGate(g);
+}
+function finishPolygon(p) {
+  const pts = draw.pts.filter((q, i, a) => !i || Math.hypot(q[0] - a[i - 1][0], q[1] - a[i - 1][1]) > 3);
+  draw = null;
+  if (pts.length < 3) return refresh();
+  const g = newGate(p, 'polygon');
+  g.g = { pts: pts.map(q => p2g(g, p, q)) };
+  commitGate(g);
+}
+function newGate(p, type) {
+  const k = S.nextGate++, sample = plotPath(p), used = new Set(gatesOf(sample).map(g => g.name));
+  let n = 1;
+  while (used.has('P' + n)) n++;
+  return { id: 'g' + k, sample, name: 'P' + n, type, parent: p.pop || null, x: p.x, y: p.y, xs: p.xs, ys: p.ys, color: COLORS[(k - 1) % COLORS.length], g: {} };
+}
+function commitGate(g) { S.gates.push(g); sel = g; setTool('pointer'); headers(); refresh(); save(); }
+function onDbl(p, e) {
+  if (draw && draw.type === 'polygon' && draw.pid === p.id) return finishPolygon(p);
+  if (tool !== 'pointer') return;
+  const hit = hitGate(p, pos(p, e));
+  if (!hit) return;
+  if (hit.label) rename(hit.g, e.clientX - 20, e.clientY - 10);
+  else { const np = addPlot(p.y == null ? 'hist' : 'dot', hit.g.id); if (np && p.sample) { np.sample = p.sample; headers(); refresh([np.id]); save(); } }
+}
+function rename(g, x, y) {
+  const i = el('input', 'rename'); i.value = g.name; i.setAttribute('aria-label', 'Population name');
+  i.style.left = x + 'px'; i.style.top = y + 'px';
+  document.body.append(i); i.focus(); i.select();
+  let done = false;
+  const end = ok => { if (done) return; done = true; if (ok && i.value.trim()) { g.name = i.value.trim(); headers(); refresh(); save(); } i.remove(); };
+  i.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') end(true); if (e.key === 'Escape') end(false); };
+  i.onblur = () => end(true);
+}
+function setTool(t) {
+  tool = t; draw = null;
+  document.querySelectorAll('#tools button').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+  S.plots.forEach(p => p.el.ov.style.cursor = t === 'pointer' ? 'default' : 'crosshair');
+  refresh();
+}
+
+/* ---------------- side panels ---------------- */
+const filesUnder = n => n.files.map(f => f.path).concat(...n.dirs.map(filesUnder));
+function renderTree() {
+  const tree = $('#tree'), bar = $('#applyBar');
+  tree.replaceChildren();
+  fileOrder = []; fileInfo.clear();
+  if (!S.folders.length) tree.append(el('div', 'empty', 'No folders yet. Use "+ Folder" to import a folder of .fcs files.'));
+  const am = applyMode;
+  const box = (checked, some, onchange, label) => {
+    const c = el('input', 'ck'); c.type = 'checkbox'; c.checked = checked; c.indeterminate = !checked && some;
+    c.setAttribute('aria-label', label);
+    c.onclick = e => e.stopPropagation();
+    c.onchange = () => { onchange(c.checked); renderTree(); };
+    return c;
+  };
+  const node = (n, root, top) => {
+    const wrap = el('div'), row = el('div', 'trow dir' + (top ? ' root' : '')), open = !S.collapsed.includes(n.path);
+    const caret = el('button', 'caret', open ? '\u2212' : '+'); caret.title = open ? 'Collapse' : 'Expand';
+    row.append(caret);
+    if (am) {
+      const fs = filesUnder(n).filter(f => f !== am.src), k = fs.filter(f => am.checked.has(f)).length;
+      const c = box(fs.length > 0 && k === fs.length, k > 0, on => fs.forEach(f => on ? am.checked.add(f) : am.checked.delete(f)), 'Select every sample in ' + n.name);
+      c.disabled = !fs.length;
+      row.append(c);
+    }
+    row.append(el('span', 'nm', n.name));
+    row.title = n.path;
+    if (top && !am) { const x = el('button', 'x', '\u00d7'); x.title = 'Remove this folder from the workspace'; x.onclick = e => { e.stopPropagation(); removeFolder(root); }; row.append(x); }
+    caret.onclick = e => { e.stopPropagation(); if (open) S.collapsed.push(n.path); else S.collapsed = S.collapsed.filter(c => c !== n.path); renderTree(); save(); };
+    row.onclick = () => { const c = row.querySelector('.ck'); if (c) { if (!c.disabled) c.click(); } else caret.click(); };
+    wrap.append(row);
+    const kids = el('div', 'kids'); kids.hidden = !open;
+    n.dirs.forEach(d => kids.append(node(d, root, false)));
+    n.files.forEach(f => {
+      fileOrder.push(f.path); fileInfo.set(f.path, { name: f.name, root, short: shortName(f.name, n.name) });
+      const r = el('div', 'trow file' + (f.path === S.active ? ' active' : ''));
+      const short = shortName(f.name, n.name);
+      if (am) {
+        const c = box(am.checked.has(f.path), false, on => on ? am.checked.add(f.path) : am.checked.delete(f.path), 'Apply gating to ' + short);
+        c.disabled = f.path === am.src;
+        r.append(c);
+      }
+      r.append(el('span', 'nm', short + (am && f.path === am.src ? '  (source)' : ''))); r.title = f.path; r.dataset.path = f.path;
+      r.onclick = () => { if (am) { const c = r.querySelector('.ck'); if (!c.disabled) c.click(); } else setActive(f.path); };
+      kids.append(r);
+    });
+    wrap.append(kids);
+    return wrap;
+  };
+  S.folders.forEach(f => tree.append(node(f.tree, f.path, true)));
+  $('#side').classList.toggle('applying', !!am);
+  bar.hidden = !am;
+  if (am) {
+    const k = am.checked.size, go = el('button', 'primary', 'Apply to ' + k + (k === 1 ? ' sample' : ' samples')), no = el('button', '', 'Cancel');
+    go.disabled = !k;
+    go.onclick = () => {
+      const targets = [...am.checked];
+      applyGating(am.src, targets);
+      applyMode = null; renderTree(); headers(); refresh(true); save();
+      $('#status').textContent = 'Gating from ' + baseName(am.src) + ' applied to ' + targets.length + (targets.length === 1 ? ' sample.' : ' samples.');
+    };
+    no.onclick = () => { applyMode = null; renderTree(); };
+    const btns = el('div', 'abtns'); btns.append(no, go);
+    bar.replaceChildren(el('div', '', 'Tick the samples or folders that should get the gates of ' + baseName(am.src) + '. Gates they already have are replaced.'), btns);
+  }
+  markGated();
+}
+function markGated() {
+  const has = new Set(S.gates.map(g => g.sample));
+  document.querySelectorAll('#tree .file').forEach(r => r.classList.toggle('gated', has.has(r.dataset.path)));
+}
+function setActive(path) {
+  S.active = path;
+  document.querySelectorAll('#tree .file').forEach(r => r.classList.toggle('active', r.dataset.path === path));
+  const r = document.querySelector('#tree .file.active'); if (r) r.scrollIntoView({ block: 'nearest' });
+  const s = sampleOf(path);
+  if (s && s.state === 'ok' && !S.plots.length) defaultPlots();
+  headers(); refresh(true); save();
+}
+async function addFolder(path) {
+  const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json();
+  if (S.folders.some(f => f.path === tree.path)) return;
+  S.folders.push({ path: tree.path, tree });
+  renderTree(); headers();
+  if (!S.active && fileOrder.length) setActive(fileOrder[0]);
+  save();
+}
+function removeFolder(path) {
+  S.folders = S.folders.filter(f => f.path !== path);
+  renderTree(); headers();
+  if (S.active && !fileInfo.has(S.active)) { S.active = null; if (fileOrder.length) setActive(fileOrder[0]); }
+  refresh(true); save();
+}
+function renderPops() {
+  const box = $('#pops'), s = samples.get(S.active);
+  box.replaceChildren();
+  markGated();
+  if (!s || s.state !== 'ok') { box.append(el('div', 'empty', 'Gates and counts of the active sample appear here.')); return; }
+  const gs = gatesOf(S.active);
+  $('#applyBtn').disabled = !gs.length || !!applyMode;
+  const all = el('div', 'trow'); all.append(el('span', 'nm', 'All Events'), el('span', 'ct', s.n.toLocaleString()));
+  all.onclick = () => { sel = null; refresh(); };
+  box.append(all);
+  (function walk(par, parent) {
+    gs.filter(g => (g.parent || null) === par).forEach(g => {
+      const row = el('div', 'trow' + (g === sel ? ' sel' : '')), kids = el('div', 'kids');
+      const sw = el('span', 'sw'); sw.style.background = g.color;
+      const c = countOf(s, g.id), pc = countOf(s, g.parent);
+      const nm = el('span', 'nm', g.name), x = el('button', 'x', '\u00d7'); x.title = 'Delete this gate and its children';
+      row.append(sw, nm, el('span', 'ct', c.toLocaleString() + '  ' + (pc ? (100 * c / pc).toFixed(1) : '0.0') + '%'), x);
+      row.title = g.type + ' gate on ' + g.x + (g.y ? ' / ' + g.y : '') + '. Double-click to rename.';
+      row.onclick = () => { sel = g; refresh(); };
+      row.ondblclick = e => { const r = nm.getBoundingClientRect(); rename(g, r.left, r.top - 2); };
+      x.onclick = e => { e.stopPropagation(); deleteGate(g); };
+      parent.append(row, kids);
+      walk(g.id, kids);
+    });
+  })(null, box);
+  if (!gs.length) box.append(el('div', 'empty', 'No gates on this sample yet. Draw one on a plot, or apply gating from another sample.'));
+}
+$('#applyBtn').onclick = () => {
+  if (!S.active || !gatesOf(S.active).length) return;
+  applyMode = { src: S.active, checked: new Set() };
+  renderTree(); renderPops();
+};
+function status() {
+  const s = samples.get(S.active);
+  $('#status').textContent = !S.active ? '' : baseName(S.active) + (s && s.state === 'ok' ? '  ·  ' + s.n.toLocaleString() + ' events' : '');
+}
+
+/* ---------------- folder dialog ---------------- */
+async function browse(path) {
+  const info = $('#fInfo'), list = $('#fList');
+  try {
+    const d = await (await api('/api/ls?path=' + encodeURIComponent(path))).json();
+    $('#fPath').value = d.path;
+    info.className = ''; info.textContent = d.nfcs + ' .fcs file' + (d.nfcs === 1 ? '' : 's') + ' directly in this folder; subfolders are imported too.';
+    list.replaceChildren();
+    if (d.parent !== d.path) { const up = el('div', '', '↑  ..'); up.onclick = () => browse(d.parent); list.append(up); }
+    d.dirs.forEach(n => { const r = el('div', '', n); r.onclick = () => browse(d.path.replace(/\/$/, '') + '/' + n); list.append(r); });
+    localStorage.setItem('flowgrid.lastDir', d.path);
+  } catch (e) { info.className = 'err'; info.textContent = e.message; }
+}
+$('#addFolder').onclick = () => { $('#folderDlg').showModal(); browse(localStorage.getItem('flowgrid.lastDir') || '~'); };
+$('#fPath').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); browse($('#fPath').value); } };
+$('#fCancel').onclick = () => $('#folderDlg').close();
+$('#fImport').onclick = async () => {
+  try { await addFolder($('#fPath').value); $('#folderDlg').close(); }
+  catch (e) { $('#fInfo').className = 'err'; $('#fInfo').textContent = e.message; }
+};
+
+/* ---------------- toolbar, keys, persistence ---------------- */
+document.querySelectorAll('#tools button').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+$('#addDot').onclick = () => addPlot('dot', (S.plots.find(p => p.id === focusId) || {}).pop);
+$('#addHist').onclick = () => addPlot('hist', (S.plots.find(p => p.id === focusId) || {}).pop);
+document.addEventListener('keydown', e => {
+  if (e.target.closest('input,select,textarea,dialog')) return;
+  if (e.key === 'Escape') { closePop(); if (applyMode) { applyMode = null; renderTree(); refresh(); } else if (draw) { draw = null; refresh(); } else setTool('pointer'); }
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && sel) deleteGate(sel);
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!fileOrder.length || applyMode) return;
+    e.preventDefault();
+    const i = fileOrder.indexOf(S.active), j = Math.max(0, Math.min(fileOrder.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)));
+    if (j !== i) setActive(fileOrder[j]);
+  } else if (!e.ctrlKey && !e.metaKey) {
+    const t = { v: 'pointer', p: 'polygon', r: 'rect', e: 'ellipse' }[e.key.toLowerCase()];
+    if (t) setTool(t);
+  }
+});
+
+let saveT = 0;
+function save() {
+  clearTimeout(saveT);
+  $('#saved').textContent = '';
+  saveT = setTimeout(async () => {
+    const body = JSON.stringify({
+      v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates,
+      nextPlot: S.nextPlot, nextGate: S.nextGate,
+      plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
+    });
+    try { await api('/api/workspace', { method: 'PUT', body }); $('#saved').textContent = 'Saved'; }
+    catch (e) { $('#saved').textContent = 'Not saved'; }
+  }, 500);
+}
+async function init() {
+  let w = {};
+  try { w = await (await api('/api/workspace')).json(); } catch (e) {}
+  for (const path of w.folders || []) {
+    try { const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json(); S.folders.push({ path: tree.path, tree }); } catch (e) {}
+  }
+  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
+  renderTree();
+  S.active = w.active && fileInfo.has(w.active) ? w.active : null;
+  // Workspaces saved before gates were per-file: those gates applied to everything, so give each file a copy.
+  if (S.gates.some(g => !g.sample)) {
+    const old = S.gates.filter(g => !g.sample);
+    S.gates = S.gates.filter(g => g.sample);
+    fileOrder.forEach(f => old.forEach(g => S.gates.push(Object.assign(JSON.parse(JSON.stringify(g)), { sample: f }))));
+  }
+  (w.plots || []).forEach(p => { S.plots.push(p); makePlot(p); });
+  renderTree(); headers(); growGrid(); renderPops();
+  if (S.active) setActive(S.active);
+}
+init();

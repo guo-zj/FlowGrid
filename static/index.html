@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FlowGrid</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand">FlowGrid</div>
+  <div class="group" id="tools" role="toolbar" aria-label="Gate tools">
+    <button data-tool="pointer" class="on" title="Select and edit gates (V)">Pointer</button>
+    <button data-tool="polygon" title="Polygon gate (P). Click to add points, double-click to close.">Polygon</button>
+    <button data-tool="rect" title="Rectangle gate (R). On a histogram this draws a range.">Rectangle</button>
+    <button data-tool="ellipse" title="Ellipse gate (E)">Ellipse</button>
+  </div>
+  <div class="group">
+    <button id="addDot" title="Add a two-parameter plot">+ Dot plot</button>
+    <button id="addHist" title="Add a histogram">+ Histogram</button>
+  </div>
+  <div id="status"></div>
+  <div id="saved"></div>
+</header>
+<div id="main">
+  <aside id="side">
+    <section id="expSec">
+      <div class="shead"><span>Experiments</span><button id="addFolder" title="Add a folder">+ Folder</button></div>
+      <div id="applyBar" hidden></div>
+      <div id="tree" tabindex="0"></div>
+    </section>
+    <section id="popSec">
+      <div class="shead"><span>Populations</span><button id="applyBtn" title="Copy the active sample's gates to other samples" disabled>Apply gating…</button></div>
+      <div id="pops"></div>
+    </section>
+  </aside>
+  <div id="gridWrap"><div id="grid"></div></div>
+</div>
+
+<dialog id="folderDlg">
+  <form method="dialog">
+    <h2>Add a folder</h2>
+    <input id="fPath" type="text" spellcheck="false" autocomplete="off" aria-label="Folder path">
+    <div id="fInfo"></div>
+    <div id="fList"></div>
+    <div class="dbtns">
+      <button type="button" id="fCancel">Cancel</button>
+      <button type="button" id="fImport" class="primary">Import this folder</button>
+    </div>
+  </form>
+</dialog>
+<div id="pop" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

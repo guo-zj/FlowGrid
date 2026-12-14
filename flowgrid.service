@@ -1,0 +1,16 @@
+# systemd user unit for FlowGrid: restarts on failure and starts at login.
+# Install (see README.md, "Start at login"):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/Code/flowgrid/flowgrid.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now flowgrid
+[Unit]
+Description=FlowGrid flow cytometry viewer
+
+[Service]
+ExecStart=/usr/bin/env python3 -u %h/Code/flowgrid/server.py --host 127.0.0.1 --port 8790
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
