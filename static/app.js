@@ -9,7 +9,7 @@ const T = { lin: v => v, log: v => Math.log10(v > 1 ? v : 1), biex: v => Math.as
 const INV = { lin: u => u, log: u => Math.pow(10, u), biex: u => COF * Math.sinh(u * LN10) };
 const COLORS = ['#d1362b', '#1f77d0', '#1e9e58', '#b3579f', '#d98a14', '#0f9aa8', '#7a5cd6', '#6b7a1f'];
 
-const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], derived: [], kin: {}, nextPlot: 1, nextGate: 1 };
+const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], derived: [], kin: {}, hidePrefixes: [], nextPlot: 1, nextGate: 1 };
 let tool = 'pointer', sel = null, focusId = null, draw = null, drag = null;   // sel is the selected gate object
 let note = null;  // one-off message (e.g. Apply gating result) shown until the active sample changes
 let applyMode = null;        // while choosing targets: {kind:'gates'|'param', src, checked:Set, name?, info?: Map(path -> reason or '')}
@@ -103,8 +103,10 @@ function evict() {
   for (const k of samples.keys()) { if (samples.size <= 60) break; if (!keep.has(k)) samples.delete(k); }
 }
 const plotPath = p => p.sample || S.active;
-const shortName = (name, dir) => { name = name.replace(/\.fcs$/i, ''); return dir && name.startsWith(dir + '_') && name.length > dir.length + 1 ? name.slice(dir.length + 1) : name; };
-const baseName = path => { const f = fileInfo.get(path); return f ? f.short : path.split('/').pop().replace(/\.fcs$/i, ''); };
+// Text left out of displayed sample names (Tools > Hide name prefixes); files are never renamed.
+const hidePre = name => { for (const p of S.hidePrefixes || []) if (p && name.startsWith(p) && name.length > p.length) name = name.slice(p.length); return name; };
+const shortName = (name, dir) => { name = name.replace(/\.fcs$/i, ''); return hidePre(dir && name.startsWith(dir + '_') && name.length > dir.length + 1 ? name.slice(dir.length + 1) : name); };
+const baseName = path => { const f = fileInfo.get(path); return f ? f.short : shortName(path.split('/').pop(), null); };
 const paramText = pr => pr.label ? pr.label + ' (' + pr.name + ')' : pr.name;
 const defaultScale = name => /^(fsc|ssc|time|event|imageflag)|-w$/i.test(name) ? 'lin' : 'log';
 const scaleFor = (s, name) => { const i = s.pidx.get(name), q = i == null ? null : s.params[i]; return q && q.derived ? q.scale : defaultScale(name); };
@@ -1309,10 +1311,12 @@ function status() {
 /* ---------------- kinetics ---------------- */
 // Calcium-flux style summary per sample: median of a parameter in time bins, divided by a
 // baseline median R0, and single-number statistics from that curve. Settings live in S.kin.
-const KIN0 = { param: null, pop: null, folder: null, filter: null, bin: 5, base: null, b0: 0, b1: 30, s0: null, s1: null, resp: 'p95' };
+const KIN0 = { param: null, pop: null, folder: null, filter: null, bin: 5, base: null, b0: 0, b1: 30, s0: null, s1: null, resp: 'p95', sel: [], hide: [], groupBy: '' };
 const MINBIN = 10;  // a time bin needs this many events to get a median
 let view = 'plots', kinT = 0, kinRows = [];
-const kinHidden = new Set();  // sample paths whose curve is hidden in the chart (click a row to toggle)
+// Kinetics samples are split into Selected (computed, plotted, in the table) and Unselected (names only).
+// S.kin.sel: selected paths; S.kin.hide: result columns hidden in the Selected table. Ticks are not saved.
+const kinTick = { sel: new Set(), un: new Set() };
 // Defaults adapt to the folder: _kinetics/_baseline pairs -> paired baseline and a "kinetics"
 // name filter; otherwise one file per sample -> baseline from a time window at the start.
 function kcfg() {
@@ -1425,9 +1429,10 @@ function runKin() {
   const sa = samples.get(S.active), fk = [S.active, sa && sa.state, sa && sa.params && sa.params.map(q => q.name).join(), gatesOf(S.active).map(g => g.id + g.name).join(), S.folders.length].join('|');
   if (fk !== kinFormKey && !$('#kinForm').contains(document.activeElement)) { kinFormKey = fk; kinForm(); }
   const c = kcfg();
-  const files = c.folder ? kinFiles(c) : [];
-  files.forEach(f => { sampleOf(f); if (c.base === 'pair') { const b = pairOf(f); if (b) sampleOf(b); } });
-  kinRows = c.param ? files.map(f => kinRow(f, c)) : [];
+  const files = c.folder ? kinFiles(c) : [], sel = new Set(c.sel || []), chosen = files.filter(f => sel.has(f));
+  // Only selected samples are loaded and computed.
+  chosen.forEach(f => { sampleOf(f); if (c.base === 'pair') { const b = pairOf(f); if (b) sampleOf(b); } });
+  kinRows = c.param ? chosen.map(f => kinRow(f, c)) : chosen.map(f => ({ path: f, name: baseName(f), why: 'choose a parameter' }));
   renderKin(c, files);
 }
 function setView(v) {
@@ -1460,6 +1465,14 @@ function kinForm() {
   pp.value = c.pop || ''; pp.onchange = () => put('pop', pp.value || null);
   pp.title = 'Matched in each sample by gate, as Apply gating copies them';
   field('Population', pp);
+  const gb = el('select');
+  gb.append(new Option('None', ''));
+  groupRules().forEach(r => gb.append(new Option(r.name, r.name)));
+  gb.value = groupRules().some(r => r.name === c.groupBy) ? c.groupBy : '';
+  gb.onchange = () => put('groupBy', gb.value);
+  const gr = el('button', '', 'Rules…'); gr.type = 'button'; gr.title = 'Edit how cell, antigen, concentration and other properties are found in sample names';
+  gr.onclick = groupDialog;
+  field('Group by', gb, gr);
   const fs = el('select');
   S.folders.forEach(f => fs.append(new Option(f.tree.name, f.path)));
   fs.value = c.folder || ''; fs.onchange = () => { S.kin.filter = null; S.kin.base = null; put('folder', fs.value); kinForm(); };
@@ -1493,41 +1506,182 @@ const KCOLS = [
   ['thrFold', 'Threshold / R0', 'The responder threshold as a multiple of R0'],
   ['resp', '% responders', 'Events in the analysis window above the responder threshold'],
 ];
-const kfmt = (k, v) => !isFinite(v) ? '–' : k === 'n' ? v.toLocaleString() : k === 'ttp' ? v.toFixed(0) : k === 'resp' ? v.toFixed(1) : k === 'auc' ? v.toFixed(1) : (+v.toPrecision(3)).toString();
+// Result columns plus one column per grouping property ('g:<name>'), properties first.
+const kinCols = () => groupRules().map(r => ['g:' + r.name, r.name, 'Found in the sample name by the grouping rules (Tools > Kinetics grouping)']).concat(KCOLS);
+const kinVal = (r, k) => k.startsWith('g:') ? (r.keys || {})[k.slice(2)] : r[k];
+// Split paths into [value, paths] groups by the Group by property, sorted; one unnamed group when grouping is off.
+function kinGroups(paths, by) {
+  if (!by) return [[undefined, paths]];
+  const rules = groupRules(), m = new Map();
+  paths.forEach(p => { const v = extractKeys(baseName(p), rules)[by] ?? null; if (!m.has(v)) m.set(v, []); m.get(v).push(p); });
+  return [...m.entries()].sort((a, b) => groupCmp(a[0], b[0]));
+}
+const kfmt = (k, v) => k.startsWith('g:') ? (v == null ? '–' : v) : !isFinite(v) ? '–' : k === 'n' ? v.toLocaleString() : k === 'ttp' ? v.toFixed(0) : k === 'resp' ? v.toFixed(1) : k === 'auc' ? v.toFixed(1) : (+v.toPrecision(3)).toString();
+function kinMove(toSel) {
+  const from = toSel ? kinTick.un : kinTick.sel, sel = new Set(S.kin.sel || []);
+  if (!from.size) return;
+  from.forEach(p => toSel ? sel.add(p) : sel.delete(p));
+  from.clear();
+  S.kin.sel = [...sel]; save(); runKin();
+}
+// A header checkbox that ticks every row of a list; indeterminate when only some are ticked.
+function allBox(paths, tick, label) {
+  const c = el('input'); c.type = 'checkbox'; c.setAttribute('aria-label', label); c.title = label;
+  const k = paths.filter(p => tick.has(p)).length;
+  c.checked = paths.length > 0 && k === paths.length; c.indeterminate = k > 0 && k < paths.length; c.disabled = !paths.length;
+  c.dataset.paths = JSON.stringify(paths);
+  c.onchange = () => { paths.forEach(p => c.checked ? tick.add(p) : tick.delete(p)); kinTicksUI(); };
+  return c;
+}
+function rowBox(p, tick, name) {
+  const c = el('input'); c.type = 'checkbox'; c.checked = tick.has(p); c.setAttribute('aria-label', 'Tick ' + name);
+  c.onclick = e => e.stopPropagation();
+  c.onchange = () => { c.checked ? tick.add(p) : tick.delete(p); kinTicksUI(); };
+  return c;
+}
+// Reflect kinTick in the rows, header boxes and move buttons without rebuilding the lists
+// (rebuilding would replace the row under the mouse and swallow double-clicks).
+function kinTicksUI() {
+  for (const [id, tick] of [['#kinUn', kinTick.un], ['#kinSel', kinTick.sel]]) {
+    const rows = [...document.querySelectorAll(id + ' .krow[data-path]')], paths = rows.map(r => r.dataset.path);
+    rows.forEach(r => { const on = tick.has(r.dataset.path); r.classList.toggle('on', on); r.querySelector('input').checked = on; });
+    document.querySelectorAll(id + ' input[data-paths]').forEach(a => {
+      const ps = JSON.parse(a.dataset.paths), k = ps.filter(p => tick.has(p)).length;
+      a.checked = ps.length > 0 && k === ps.length; a.indeterminate = k > 0 && k < ps.length;
+    });
+  }
+  const u = kinTick.un.size, v = kinTick.sel.size, n = x => x + (x === 1 ? ' sample' : ' samples');
+  $('#kinAdd').disabled = !u; $('#kinRemove').disabled = !v;
+  $('#kinAdd').title = u ? 'Move ' + n(u) + ' to Selected' : 'Tick samples under Unselected first';
+  $('#kinRemove').title = v ? 'Move ' + n(v) + ' back to Unselected' : 'Tick samples under Selected first';
+}
+let kinFilesShown = [];
 function renderKin(c, files) {
-  const tbl = $('#kinTable'), note = $('#kinNote');
-  tbl.replaceChildren();
-  if (!c.param) { note.textContent = 'Choose a parameter. A derived ratio, made in the Parameters panel, is the usual choice.'; drawKin([]); return; }
-  if (!files.length) { note.textContent = 'No samples in this folder match "' + (c.filter || '') + '".'; drawKin([]); return; }
+  if (files) kinFilesShown = files; else files = kinFilesShown;  // null: only ticks changed, reuse the last list
+  const note = $('#kinNote'), sel = new Set(c.sel || []), chosen = files.filter(f => sel.has(f)), rest = files.filter(f => !sel.has(f));
+  // Forget ticks on samples that are no longer in that list.
+  [...kinTick.sel].forEach(p => { if (!chosen.includes(p)) kinTick.sel.delete(p); });
+  [...kinTick.un].forEach(p => { if (!rest.includes(p)) kinTick.un.delete(p); });
   const ok = kinRows.filter(r => !r.why);
-  note.textContent = 'Median ' + c.param + ' in ' + (+c.bin || 5) + ' s bins, divided by R0 (' + (c.base === 'pair' ? 'median of the paired _baseline file' : 'median between ' + c.b0 + ' and ' + c.b1 + ' s') + '). '
+  if (!c.param) note.textContent = 'Choose a parameter. A derived ratio, made in the Parameters panel, is the usual choice.';
+  else if (!files.length) note.textContent = 'No samples in this folder match "' + (c.filter || '') + '".';
+  else note.textContent = 'Median ' + c.param + ' in ' + (+c.bin || 5) + ' s bins, divided by R0 (' + (c.base === 'pair' ? 'median of the paired _baseline file' : 'median between ' + c.b0 + ' and ' + c.b1 + ' s') + '). '
     + (String(c.resp)[0] === 'f' ? 'Responders are events above ' + c.resp.slice(1) + ' × R0.'
       : 'Responders are events above the ' + c.resp.slice(1) + 'th percentile of the baseline, so about ' + (100 - +c.resp.slice(1)) + '% is the level with no response.'
         + (ok.some(r => r.thrFold > 3) ? ' In some samples that threshold is over 3 × R0, which usually means debris or dead cells in the baseline: gate the population or use a threshold relative to R0.' : ''));
-  const hr = el('tr'); hr.append(el('th', '', ''), el('th', '', 'Sample'));
-  KCOLS.forEach(([, h, tip]) => { const th = el('th', 'n', h); th.title = tip; hr.append(th); });
-  const th = el('thead'); th.append(hr); tbl.append(th);
-  const tb = el('tbody');
-  kinRows.forEach(r => {
-    const tr = el('tr' , kinHidden.has(r.path) ? 'off' : ''), sw = el('span', 'sw');
-    if (!r.why) { tr.classList.add('click'); tr.title = 'Click to hide or show this curve'; tr.onclick = () => { kinHidden.has(r.path) ? kinHidden.delete(r.path) : kinHidden.add(r.path); renderKin(c, files); }; }
-    if (!r.why) { r.color = COLORS[ok.indexOf(r) % COLORS.length]; sw.style.background = r.color; }
-    const td0 = el('td'); td0.append(sw);
-    const nm = el('td', 'kname', r.name); nm.title = r.path + (r.base ? '\nBaseline: ' + r.base : '') + (r.baseNote ? ' (' + r.baseNote + ')' : '');
-    tr.append(td0, nm);
-    if (r.why) { const td = el('td', 'why', r.why); td.colSpan = KCOLS.length; tr.append(td); }
-    else KCOLS.forEach(([k]) => tr.append(el('td', 'n', kfmt(k, r[k]))));
-    tb.append(tr);
+
+  // Unselected: names only.
+  const uh = $('#kinUn .khead'), ub = $('#kinUn .kbody');
+  uh.replaceChildren(allBox(rest, kinTick.un, 'Tick all unselected samples'), el('span', 'kt', 'Unselected'), el('span', 'kc', String(rest.length)));
+  ub.replaceChildren();
+  if (!rest.length) ub.append(el('div', 'empty', files.length ? 'Every sample is selected.' : 'No samples.'));
+  const by = c.groupBy && groupRules().some(r => r.name === c.groupBy) ? c.groupBy : '';
+  const gLabel = v => (v === null ? '(no ' + by + ')' : by + ': ' + v);
+  kinGroups(rest, by).forEach(([v, ps]) => {
+    if (v !== undefined) {
+      const g = el('div', 'kgroup');
+      g.append(allBox(ps, kinTick.un, 'Tick every unselected sample with ' + gLabel(v)), el('span', 'kt', gLabel(v)), el('span', 'kc', String(ps.length)));
+      ub.append(g);
+    }
+    ps.forEach(p => unRow(p));
   });
-  tbl.append(tb);
-  drawKin(ok.filter(r => !kinHidden.has(r.path)), c);
+  function unRow(p) {
+    const r = el('div', 'krow' + (kinTick.un.has(p) ? ' on' : '')), nm = baseName(p);
+    r.append(rowBox(p, kinTick.un, nm), el('span', 'nm', nm));
+    r.title = p + '\nClick to tick; double-click to select it.';
+    r.dataset.path = p;
+    r.onclick = () => { kinTick.un.has(p) ? kinTick.un.delete(p) : kinTick.un.add(p); kinTicksUI(); };
+    r.ondblclick = () => { kinTick.un.clear(); kinTick.un.add(p); kinMove(true); };
+    ub.append(r);
+  }
+
+  // Selected: table with the results; columns can be hidden.
+  const allCols = kinCols(), hide = new Set((c.hide || []).filter(k => allCols.some(x => x[0] === k))), cols = allCols.filter(([k]) => !hide.has(k));
+  const rules = groupRules();
+  kinRows.forEach(r => { r.keys = extractKeys(r.name, rules); });
+  const sh = $('#kinSel .khead'), tbl = $('#kinTable');
+  const colBtn = el('button', 'kcolbtn', 'Columns'); colBtn.type = 'button';
+  colBtn.title = 'Show or hide result columns'; colBtn.setAttribute('aria-haspopup', 'true');
+  colBtn.textContent = hide.size ? 'Columns (' + (allCols.length - hide.size) + ' of ' + allCols.length + ')' : 'Columns';
+  colBtn.onclick = e => { e.stopPropagation(); kinColMenu(colBtn); };
+  sh.replaceChildren(allBox(chosen, kinTick.sel, 'Tick all selected samples'), el('span', 'kt', 'Selected'), el('span', 'kc', String(chosen.length)), colBtn);
+  tbl.replaceChildren();
+  if (!chosen.length) {
+    $('#kinSel .kempty').hidden = false;
+    $('#kinSel .kempty').textContent = files.length ? 'No samples selected. Tick samples under Unselected and click Add, or double-click one.' : '';
+  } else {
+    $('#kinSel .kempty').hidden = true;
+    const hr = el('tr'); hr.append(el('th', ''), el('th', ''), el('th', '', 'Sample'));
+    cols.forEach(([k, h, tip]) => { const th = el('th', k.startsWith('g:') ? 'g' : 'n', h); th.title = tip; hr.append(th); });
+    const th = el('thead'); th.append(hr); tbl.append(th);
+    const tb = el('tbody'), byPath = new Map(kinRows.map(r => [r.path, r])), shown = [];
+    kinGroups(chosen, by).forEach(([v, ps]) => {
+      if (v !== undefined) {
+        const tr = el('tr', 'kgroup'), td = el('td');
+        td.colSpan = 3 + cols.length;
+        td.append(allBox(ps, kinTick.sel, 'Tick every selected sample with ' + gLabel(v)), el('span', 'kt', gLabel(v)), el('span', 'kc', String(ps.length)));
+        tr.append(td); tb.append(tr);
+      }
+      ps.forEach(p => { if (byPath.has(p)) { shown.push(byPath.get(p)); selRow(byPath.get(p)); } });
+    });
+    // Colours follow the order shown, so a group's curves sit next to each other in the legend.
+    ok.splice(0, ok.length, ...shown.filter(r => !r.why));
+    ok.forEach((r, i) => { r.color = COLORS[i % COLORS.length]; tb.querySelector('tr[data-path="' + CSS.escape(r.path) + '"] .sw').style.background = r.color; });
+    function selRow(r) {
+      const tr = el('tr', 'krow' + (kinTick.sel.has(r.path) ? ' on' : '')), sw = el('span', 'sw');
+      const tdc = el('td'); tdc.append(rowBox(r.path, kinTick.sel, r.name));
+      const td0 = el('td'); td0.append(sw);
+      const nm = el('td', 'kname', r.name);
+      tr.title = r.path + (r.base ? '\nBaseline: ' + r.base : '') + (r.baseNote ? ' (' + r.baseNote + ')' : '') + '\nClick to tick; double-click to unselect it.';
+      tr.append(tdc, td0, nm);
+      if (r.why) {
+        const gc = cols.filter(([k]) => k.startsWith('g:'));
+        gc.forEach(([k]) => tr.append(el('td', 'g', kfmt(k, kinVal(r, k)))));
+        const td = el('td', 'why', r.why); td.colSpan = Math.max(1, cols.length - gc.length); tr.append(td);
+      }
+      else cols.forEach(([k]) => tr.append(el('td', k.startsWith('g:') ? 'g' : 'n', kfmt(k, kinVal(r, k)))));
+      tr.dataset.path = r.path;
+      tr.onclick = () => { kinTick.sel.has(r.path) ? kinTick.sel.delete(r.path) : kinTick.sel.add(r.path); kinTicksUI(); };
+      tr.ondblclick = () => { kinTick.sel.clear(); kinTick.sel.add(r.path); kinMove(false); };
+      tb.append(tr);
+    }
+    tbl.append(tb);
+  }
+  kinTicksUI();
+  drawKin(ok, c);
 }
+function kinColMenu(anchor) {
+  const old = $('#kinColMenu');
+  if (old) { old.remove(); return; }
+  const m = el('div'); m.id = 'kinColMenu'; m.setAttribute('role', 'menu');
+  const hide = new Set(S.kin.hide || []);
+  // Re-render (the header and its button are rebuilt), then reopen the menu on the new button.
+  const set = h => { S.kin.hide = [...h]; save(); m.remove(); renderKin(kcfg(), null); kinColMenu($('#kinSel .kcolbtn')); };
+  const top = el('div', 'kcm-top'), all = el('button', '', 'Show all'), none = el('button', '', 'Hide all');
+  all.type = none.type = 'button';
+  all.onclick = () => set(new Set()); none.onclick = () => set(new Set(kinCols().map(k => k[0])));
+  top.append(all, none); m.append(top);
+  kinCols().forEach(([k, h, tip], i, a) => {
+    if (i > 0 && k.startsWith('g:') !== a[i - 1][0].startsWith('g:')) m.append(el('div', 'kcm-sep'));
+    const l = el('label'), c = el('input'); c.type = 'checkbox'; c.checked = !hide.has(k);
+    c.onchange = () => { c.checked ? hide.delete(k) : hide.add(k); set(hide); };
+    l.title = tip; l.append(c, el('span', '', h)); m.append(l);
+  });
+  anchor.after(m);
+}
+document.addEventListener('pointerdown', e => { const m = $('#kinColMenu'); if (m && !e.target.closest('#kinColMenu, .kcolbtn')) m.remove(); }, true);
+$('#kinAdd').onclick = () => kinMove(true);
+$('#kinRemove').onclick = () => kinMove(false);
 function drawKin(rows, c) {
   const cv = $('#kinChart'), wrap = cv.parentElement, dpr = window.devicePixelRatio || 1;
   const W = Math.max(300, wrap.clientWidth - 2), H = 260, L = 52, R = 14, Tp = 10, B = 34;
   cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
   const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
-  if (!rows.length) return;
+  if (!rows.length) {
+    ctx.fillStyle = '#8a95a1'; ctx.font = '13px "Open Sans", system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText((S.kin.sel || []).length ? 'No results to plot for the selected samples.' : 'Select samples below to plot them here.', W / 2, H / 2);
+    return;
+  }
   let x0 = Infinity, x1 = -Infinity, y0 = 1, y1 = 1;
   rows.forEach(r => r.curve.cx.forEach((x, i) => { const y = r.curve.fy[i]; if (!isFinite(y)) return; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }));
   if (!(x1 > x0)) x1 = x0 + 1;
@@ -1552,11 +1706,16 @@ function drawKin(rows, c) {
   });
 }
 function exportKin() {
+  if (!kinRows.length) { note = 'Nothing to export: select samples in the Kinetics view first.'; refresh(); return; }
   const c = kcfg(), q = v => /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   const pop = c.pop ? (gate(S.active, c.pop) || {}).name || c.pop : 'All Events';
   const lines = ['# FlowGrid kinetics: parameter ' + c.param + '; population ' + pop + '; baseline ' + (c.base === 'pair' ? 'paired _baseline file' : c.b0 + '-' + c.b1 + ' s') + '; bin ' + c.bin + ' s; responder threshold ' + (String(c.resp)[0] === 'f' ? c.resp.slice(1) + ' x R0' : c.resp.slice(1) + 'th percentile of baseline'),
-    ['sample', 'file', 'baseline', ...KCOLS.map(k => k[1]), 'note'].map(q).join(',')];
-  kinRows.forEach(r => lines.push([r.name, r.path, r.base || '', ...KCOLS.map(([k]) => r.why || !isFinite(r[k]) ? '' : String(r[k])), r.why || r.baseNote || ''].map(q).join(',')));
+    ['sample', 'file', 'baseline', ...kinCols().map(k => k[1]), 'note'].map(q).join(',')];
+  const rules = groupRules();
+  kinRows.forEach(r => {
+    const keys = extractKeys(r.name, rules);
+    lines.push([r.name, r.path, r.base || '', ...kinCols().map(([k]) => k.startsWith('g:') ? keys[k.slice(2)] || '' : r.why || !isFinite(r[k]) ? '' : String(r[k])), r.why || r.baseNote || ''].map(q).join(','));
+  });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\n') + '\n'], { type: 'text/csv' }));
   a.download = 'flowgrid-kinetics-' + (c.param || 'param').replace(/[^\w.-]+/g, '_') + '.csv';
@@ -1564,6 +1723,176 @@ function exportKin() {
 }
 document.querySelectorAll('#views button').forEach(b => b.onclick = () => setView(b.dataset.view));
 window.addEventListener('resize', () => { if (view === 'kin') scheduleKin(); });
+
+/* ---------------- tools menu ---------------- */
+const toolsMenu = open => {
+  $('#toolsMenu').hidden = !open; $('#toolsBtn').setAttribute('aria-expanded', open); $('#toolsBtn').classList.toggle('on', open);
+  if (open) {
+    const g = $('#tGroup'), ok = view === 'kin';
+    g.disabled = !ok; g.title = ok ? 'Find cell, antigen and concentration in sample names, to group samples in Kinetics' : 'Open the Kinetics view to use grouping';
+    $('#tPrefix').focus();
+  }
+};
+$('#toolsBtn').onclick = () => toolsMenu($('#toolsMenu').hidden);
+$('#tPrefix').onclick = () => { toolsMenu(false); prefixDialog(); };
+$('#tGroup').onclick = () => { toolsMenu(false); groupDialog(); };
+$('#toolsMenu').onkeydown = e => {
+  const items = [...$('#toolsMenu').querySelectorAll('button:not(:disabled)')], i = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') { e.stopPropagation(); toolsMenu(false); $('#toolsBtn').focus(); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus(); }
+};
+document.addEventListener('pointerdown', e => { if (!$('#toolsMenu').hidden && !e.target.closest('.toolswrap')) toolsMenu(false); }, true);
+function namesChanged() { renderTree(); headers(); refresh(true); if (view === 'kin') { kinFormKey = ''; runKin(); } }
+
+/* Tool: hide name prefixes */
+function suggestPrefixes() {
+  // Longest common start of the file names in each folder, cut back to just after an underscore.
+  const out = [];
+  for (const f of S.folders) {
+    const names = fileOrder.filter(p => fileInfo.get(p).root === f.path).map(p => fileInfo.get(p).name.replace(/\.fcs$/i, ''));
+    if (names.length < 2) continue;
+    let pre = names[0];
+    for (const n of names) while (!n.startsWith(pre)) pre = pre.slice(0, -1);
+    const k = pre.lastIndexOf('_');
+    if (k > 0 && !out.includes(pre.slice(0, k + 1))) out.push(pre.slice(0, k + 1));
+  }
+  return out;
+}
+function prefixDialog() {
+  const dlg = $('#prefixDlg'), ta = $('#pxText'), prev = $('#pxPrev'), info = $('#pxSugInfo');
+  ta.value = (S.hidePrefixes || []).join('\n'); info.textContent = '';
+  const list = () => ta.value.split('\n').map(x => x.replace(/^\s+|\s+$/g, '')).filter(Boolean);
+  const show = () => {
+    const pre = list(), apply = n => { for (const p of pre) if (n.startsWith(p) && n.length > p.length) n = n.slice(p.length); return n; };
+    prev.replaceChildren();
+    const hr = el('tr'); hr.append(el('th', '', 'File name'), el('th', '', 'Shown as')); prev.append(hr);
+    const files = fileOrder.slice(0, 12);
+    if (!files.length) { const tr = el('tr'), td = el('td', 'mute', 'Add a folder to see a preview.'); td.colSpan = 2; tr.append(td); prev.append(tr); }
+    files.forEach(p => {
+      const fi = fileInfo.get(p), raw = fi.name.replace(/\.fcs$/i, ''), dir = p.split('/').slice(-2, -1)[0];
+      const base = dir && raw.startsWith(dir + '_') ? raw.slice(dir.length + 1) : raw;
+      const tr = el('tr'); tr.append(el('td', 'mono', raw), el('td', 'mono', apply(base))); prev.append(tr);
+    });
+    if (fileOrder.length > 12) { const tr = el('tr'), td = el('td', 'mute', 'and ' + (fileOrder.length - 12) + ' more'); td.colSpan = 2; tr.append(td); prev.append(tr); }
+  };
+  ta.oninput = show;
+  $('#pxSuggest').onclick = () => {
+    const sug = suggestPrefixes().filter(x => !list().includes(x));
+    if (!sug.length) { info.textContent = 'No common prefix found beyond what is listed.'; return; }
+    ta.value = list().concat(sug).join('\n'); info.textContent = 'Added ' + sug.join(', ') + '.'; show();
+  };
+  $('#pxOk').onclick = () => { S.hidePrefixes = list(); save(); dlg.close(); namesChanged(); };
+  $('#pxCancel').onclick = () => dlg.close();
+  show(); dlg.showModal(); ta.focus();
+}
+
+/* Tool: group samples by keywords in their names (used by Kinetics) */
+// Rules run top to bottom on the displayed name; each takes its match out of the name before the next.
+const GROUP_RULES0 = [
+  { name: 'Cell / condition', how: 'first', arg: '' },
+  { name: 'Concentration', how: 'unit', arg: 'nM, pM, uM' },
+  { name: 'Antigen', how: 'start', arg: '36g' },
+];
+const GROUP_HOW = [['first', 'First keyword (before the first _)'], ['unit', 'Number followed by a unit'], ['start', 'Keyword starting with'], ['regex', 'Pattern (regular expression)']];
+const escRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const groupRules = () => (S.kin.groups && S.kin.groups.rules) || GROUP_RULES0;
+function ruleRe(r) {
+  if (r.how === 'first') return /^_*([^_]+)/;
+  if (r.how === 'unit') {
+    const u = (r.arg || '').split(/[,\s]+/).filter(Boolean).map(escRe);
+    if (!u.length) throw new Error('List at least one unit, for example nM, pM, uM.');
+    return new RegExp('(\\d+(?:\\.\\d+)?\\s?(?:' + u.join('|') + '))(?![A-Za-z])');
+  }
+  if (r.how === 'start') {
+    if (!r.arg) throw new Error('Enter the text the keyword starts with, for example 36g.');
+    return new RegExp(escRe(r.arg) + '_?([^_]+)');
+  }
+  if (!r.arg) throw new Error('Enter a pattern.');
+  try { return new RegExp(r.arg); } catch (e) { throw new Error('This pattern is not valid: ' + e.message); }
+}
+function extractKeys(name, rules) {
+  let rest = name;
+  const out = {};
+  for (const r of rules) {
+    let re;
+    try { re = ruleRe(r); } catch (e) { out[r.name] = null; continue; }
+    const m = re.exec(rest);
+    if (!m || !m[0]) { out[r.name] = null; continue; }
+    out[r.name] = (m[1] != null ? m[1] : m[0]).trim() || null;
+    rest = rest.slice(0, m.index) + '_' + rest.slice(m.index + m[0].length);
+  }
+  out._rest = rest.split('_').filter(Boolean).join('_');
+  return out;
+}
+const UNIT_M = { pM: 1e-12, nM: 1e-9, uM: 1e-6, 'µM': 1e-6, mM: 1e-3, M: 1 };
+// Sort group values: concentrations by amount, everything else in natural order; missing values last.
+function groupCmp(a, b) {
+  if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
+  const ca = /^(\d+(?:\.\d+)?)\s?(pM|nM|uM|µM|mM|M)$/.exec(a), cb = /^(\d+(?:\.\d+)?)\s?(pM|nM|uM|µM|mM|M)$/.exec(b);
+  if (ca && cb) return ca[1] * UNIT_M[ca[2]] - cb[1] * UNIT_M[cb[2]];
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+function groupDialog() {
+  const dlg = $('#groupDlg'), box = $('#grRules'), prev = $('#grPrev');
+  let rules = JSON.parse(JSON.stringify(groupRules()));
+  const c = kcfg(), files = fileOrder.filter(p => fileInfo.get(p).root === c.folder);
+  const showPrev = () => {
+    prev.replaceChildren();
+    const res = files.map(p => [p, extractKeys(baseName(p), rules)]);
+    const hr = el('tr'); hr.append(el('th', '', 'Sample'));
+    rules.forEach(r => { const n = res.filter(([, x]) => x[r.name] != null).length, th = el('th', '', r.name || '(no name)'); th.append(el('small', '', n + ' of ' + res.length)); hr.append(th); });
+    hr.append(el('th', '', 'Left over'));
+    prev.append(hr);
+    res.forEach(([p, x]) => {
+      const tr = el('tr'); tr.append(el('td', 'mono', baseName(p)));
+      rules.forEach(r => tr.append(el('td', x[r.name] == null ? 'miss' : 'mono', x[r.name] == null ? 'none' : x[r.name])));
+      tr.append(el('td', 'mono rest', x._rest));
+      prev.append(tr);
+    });
+    if (!files.length) { const tr = el('tr'), td = el('td', 'mute', 'No samples in the Kinetics folder.'); td.colSpan = rules.length + 2; tr.append(td); prev.append(tr); }
+    // rule errors and duplicate names
+    box.querySelectorAll('.grerr').forEach((e, i) => {
+      const r = rules[i]; let m = '';
+      try { ruleRe(r); } catch (er) { m = er.message; }
+      if (!m && !r.name.trim()) m = 'Give this property a name.';
+      if (!m && rules.findIndex(o => o.name.trim() === r.name.trim()) !== i) m = 'Another property already has this name.';
+      e.textContent = m;
+    });
+    $('#grOk').disabled = rules.some((r, i) => { try { ruleRe(r); } catch (e) { return true; } return !r.name.trim() || rules.findIndex(o => o.name.trim() === r.name.trim()) !== i; });
+  };
+  const build = () => {
+    box.replaceChildren();
+    rules.forEach((r, i) => {
+      const row = el('div', 'grrule'), num = el('span', 'grn', String(i + 1));
+      const nm = el('input'); nm.value = r.name; nm.placeholder = 'Property name'; nm.setAttribute('aria-label', 'Property name');
+      nm.oninput = () => { r.name = nm.value; showPrev(); };
+      const how = el('select'); GROUP_HOW.forEach(([k, t]) => how.append(new Option(t, k))); how.value = r.how;
+      how.onchange = () => { r.how = how.value; if (r.how === 'first') r.arg = ''; build(); };
+      const arg = el('input'); arg.value = r.arg || ''; arg.spellcheck = false; arg.setAttribute('aria-label', 'Rule text');
+      arg.placeholder = { unit: 'nM, pM, uM', start: '36g', regex: 'e.g. _(\\d+)$', first: '' }[r.how];
+      arg.hidden = r.how === 'first';
+      arg.title = { unit: 'Units, separated by commas. Matches a number directly followed by one of them, e.g. 50nM.', start: 'Text the keyword starts with. An _ right after it is skipped; the value is what follows, up to the next _.', regex: 'A JavaScript regular expression. The value is its first group in ( ), or the whole match.' }[r.how] || '';
+      arg.oninput = () => { r.arg = arg.value; showPrev(); };
+      const btn = (t, tip, f, dis) => { const b = el('button', 'grb', t); b.type = 'button'; b.title = tip; b.setAttribute('aria-label', tip); b.disabled = !!dis; b.onclick = f; return b; };
+      row.append(num, nm, how, arg,
+        btn('↑', 'Move up', () => { [rules[i - 1], rules[i]] = [rules[i], rules[i - 1]]; build(); }, i === 0),
+        btn('↓', 'Move down', () => { [rules[i + 1], rules[i]] = [rules[i], rules[i + 1]]; build(); }, i === rules.length - 1),
+        btn('×', 'Remove this property', () => { rules.splice(i, 1); build(); }));
+      box.append(row, el('div', 'grerr'));
+    });
+    showPrev();
+  };
+  $('#grAdd').onclick = () => { rules.push({ name: 'Property ' + (rules.length + 1), how: 'regex', arg: '' }); build(); box.querySelector('.grrule:last-of-type input')?.focus(); };
+  $('#grReset').onclick = () => { rules = JSON.parse(JSON.stringify(GROUP_RULES0)); build(); };
+  $('#grOk').onclick = () => {
+    rules.forEach(r => { r.name = r.name.trim(); });
+    S.kin.groups = { rules };
+    if (S.kin.groupBy && !rules.some(r => r.name === S.kin.groupBy)) S.kin.groupBy = '';
+    save(); dlg.close(); kinFormKey = ''; runKin();
+  };
+  $('#grCancel').onclick = () => dlg.close();
+  build(); dlg.showModal();
+}
 
 /* ---------------- save and open analysis files ---------------- */
 // A session file is the workspace JSON plus {flowgrid: 1, name, saved}. A package is a .zip with
@@ -1727,7 +2056,7 @@ document.addEventListener('keydown', e => {
 
 let saveT = 0;
 const wsData = () => ({
-  v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin,
+  v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin, hidePrefixes: S.hidePrefixes,
   nextPlot: S.nextPlot, nextGate: S.nextGate,
   plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
 });
@@ -1749,7 +2078,7 @@ async function init() {
   for (const path of w.folders || []) {
     try { const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json(); S.folders.push({ path: tree.path, tree }); } catch (e) {}
   }
-  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.derived = w.derived || []; S.kin = w.kin || {}; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
+  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.derived = w.derived || []; S.kin = w.kin || {}; S.hidePrefixes = w.hidePrefixes || []; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
   renderTree();
   S.active = w.active && fileInfo.has(w.active) ? w.active : null;
   // Workspaces saved before gates were per-file: those gates applied to everything, so give each file a copy.

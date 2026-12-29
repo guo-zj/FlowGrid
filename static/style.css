@@ -148,7 +148,7 @@ button:disabled { opacity: .5; cursor: default; }
 #kinForm input, #kinForm select { padding: 3px 4px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
 #kinNote { color: var(--mute); font-size: 12px; margin: 10px 0 6px; }
 .kchart { width: 100%; }
-#kinTable { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+#kinTable { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 #kinTable th, #kinTable td { padding: 3px 10px; border-bottom: 1px solid #e6e9ec; text-align: left; white-space: nowrap; }
 #kinTable th { font-size: 11px; color: var(--mute); font-weight: 600; cursor: help; }
 #kinTable .n { text-align: right; }
@@ -156,10 +156,6 @@ button:disabled { opacity: .5; cursor: default; }
 #kinTable .sw { display: inline-block; }
 #bar button { white-space: nowrap; }
 #bar #status { min-width: 0; }
-#kinTable tr.click { cursor: pointer; }
-#kinTable tr.click:hover { background: #f3f6f9; }
-#kinTable tr.off td { color: #a9b1ba; }
-#kinTable tr.off .sw { opacity: .25; }
 #kinForm input[type=number] { text-align: right; }
 #saveDlg .fl, #openDlg .fl { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
 #saveDlg .fl > span, #openDlg .fl > span { flex: none; color: var(--mute); }
@@ -186,3 +182,75 @@ button.ib.on { background: var(--accent); border-color: var(--accent); color: #f
 #addMenu[hidden] { display: none; }
 #addMenu button { border: none; background: none; text-align: left; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 4px; }
 #addMenu button:hover, #addMenu button:focus-visible { background: var(--accent-soft); outline: none; }
+
+/* Kinetics sample lists */
+#kinLists { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.klist { border: 1px solid var(--line); border-radius: 6px; min-width: 0; display: flex; flex-direction: column; }
+#kinUn .kbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); max-height: 40vh; }
+.khead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line);
+  border-radius: 6px 6px 0 0; position: relative; }
+.khead .kt { font-weight: 600; }
+.khead .kc { color: var(--mute); font-size: 12px; }
+.khead .kcolbtn { margin-left: auto; font-size: 12px; padding: 2px 8px; }
+.kbody { overflow: auto; padding: 4px 0; }
+.klist .krow { cursor: pointer; }
+.klist .krow:hover { background: #f3f6f9; }
+.klist .krow.on { background: var(--accent-soft); }
+#kinUn .krow { display: flex; align-items: center; gap: 8px; padding: 3px 10px; white-space: nowrap; }
+#kinUn .krow .nm { overflow: hidden; text-overflow: ellipsis; }
+#kinSel .kempty[hidden] { display: none; }
+.kmove { display: flex; align-items: center; gap: 8px; }
+.kmove .mute { color: var(--mute); font-size: 12px; }
+.kmove button { white-space: nowrap; }
+#kinColMenu { position: absolute; right: 8px; top: 34px; z-index: 20; background: #fff; border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(20,30,45,.16); padding: 6px; display: flex; flex-direction: column; min-width: 190px; font-weight: normal; }
+#kinColMenu label { display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 4px; cursor: pointer; }
+#kinColMenu label:hover { background: var(--accent-soft); }
+.kcm-top { display: flex; gap: 6px; padding: 2px 2px 6px; border-bottom: 1px solid #e6e9ec; margin-bottom: 4px; }
+.kcm-top button { flex: 1; font-size: 12px; padding: 2px 6px; }
+
+/* tools menu and dialogs */
+.toolswrap { position: relative; }
+.menu { position: absolute; top: 32px; left: 0; z-index: 30; background: #fff; border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(20,30,45,.16); padding: 4px; display: flex; flex-direction: column; min-width: 190px; }
+.menu[hidden] { display: none; }
+.menu button { border: none; background: none; text-align: left; padding: 6px 8px; border-radius: 4px; white-space: nowrap; }
+.menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--accent-soft); outline: none; }
+.menu button:disabled { color: #a9b1ba; cursor: default; }
+#prefixDlg p, #groupDlg p { margin: 0 0 10px; }
+#prefixDlg .mute, #groupDlg .mute { color: var(--mute); font-size: 12px; }
+#pxText { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; padding: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; }
+.pxrow { display: flex; align-items: center; gap: 10px; margin: 6px 0 10px; }
+.tblwrap { max-height: 40vh; overflow: auto; border: 1px solid #e6e9ec; border-radius: 4px; }
+.ptbl { border-collapse: collapse; width: 100%; font-size: 12px; }
+.ptbl th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--mute); padding: 4px 8px; white-space: nowrap; }
+.ptbl th small { display: block; font-weight: normal; }
+.ptbl td { padding: 3px 8px; border-top: 1px solid #eef0f2; white-space: nowrap; }
+.ptbl .mono { font-family: ui-monospace, monospace; }
+.ptbl td.miss { color: #a05a00; font-style: italic; }
+.ptbl td.rest { color: var(--mute); }
+#groupDlg { width: 980px; }
+.grrule { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.grrule .grn { width: 18px; color: var(--mute); text-align: right; flex: none; }
+.grrule input, .grrule select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+.grrule input:first-of-type { width: 170px; }
+.grrule input[aria-label="Rule text"] { flex: 1; font-family: ui-monospace, monospace; min-width: 0; }
+.grrule input[hidden] { display: block; visibility: hidden; flex: 1; }
+.grrule .grb { padding: 1px 7px; }
+.grerr { color: #c0271d; font-size: 12px; margin-left: 24px; }
+.grerr:empty { display: none; }
+#grAdd { margin: 8px 0 10px 24px; }
+.grprev { max-height: 45vh; }
+.dbtns .left { margin-right: auto; }
+
+/* Kinetics groups */
+.kgroup { display: flex; align-items: center; gap: 8px; padding: 6px 10px 3px; font-size: 12px; }
+#kinUn .kgroup { grid-column: 1 / -1; border-top: 1px solid #eef0f2; }
+#kinUn .kgroup:first-child { border-top: none; }
+.kgroup .kt { font-weight: 600; }
+.kgroup .kc { color: var(--mute); }
+#kinTable tr.kgroup td { padding: 8px 10px 3px; background: #fafbfc; }
+#kinTable tr.kgroup td > * { vertical-align: middle; margin-right: 6px; }
+#kinTable td.g, #kinTable th.g { text-align: left; font-family: ui-monospace, monospace; font-size: 12px; }
+#kinTable th.g { font-family: inherit; }
+.kcm-sep { border-top: 1px solid #e6e9ec; margin: 4px 0; }
