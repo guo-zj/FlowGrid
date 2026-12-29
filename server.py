@@ -46,7 +46,7 @@ def is_fcs(name):
 
 def list_dir(path):
     path = norm(path)
-    dirs, nfcs = [], 0
+    dirs, fcs = [], []
     with os.scandir(path) as it:
         for e in it:
             if e.name.startswith("."):
@@ -55,11 +55,12 @@ def list_dir(path):
                 if e.is_dir():
                     dirs.append(e.name)
                 elif is_fcs(e.name):
-                    nfcs += 1
+                    fcs.append(e.name)
             except OSError:
                 pass
     dirs.sort(key=str.lower)
-    return {"path": path, "parent": os.path.dirname(path), "dirs": dirs, "nfcs": nfcs}
+    fcs.sort(key=str.lower)
+    return {"path": path, "parent": os.path.dirname(path), "dirs": dirs, "nfcs": len(fcs), "fcs": fcs[:5000]}
 
 
 def scan(path, depth=0, budget=None):

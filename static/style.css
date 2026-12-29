@@ -264,3 +264,5 @@ button.ib.on { background: var(--accent); border-color: var(--accent); color: #f
 #autoPxDlg .mute { color: var(--mute); font-size: 12px; }
 .apitem { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
 .apitem code { font-family: ui-monospace, monospace; background: var(--accent-soft); padding: 1px 5px; border-radius: 3px; }
+#fPrefix { margin: -2px 0 6px; padding: 4px 8px; border-radius: 4px; background: var(--accent-soft); font-size: 12px; }
+#fPrefix[hidden] { display: none; }

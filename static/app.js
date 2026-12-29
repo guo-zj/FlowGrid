@@ -1111,7 +1111,7 @@ function setActive(path) {
 }
 async function addFolder(path) {
   const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json();
-  if (S.folders.some(f => f.path === tree.path)) return;
+  if (S.folders.some(f => f.path === tree.path)) throw new Error('This folder is already in the Experiments panel.');
   S.folders.push({ path: tree.path, tree });
   renderTree(); headers();
   if (!S.active && fileOrder.length) setActive(fileOrder[0]);
@@ -1777,8 +1777,21 @@ function repeatedPrefixes(folders) {
   }
   return out;
 }
+// A prefix every raw file name in these folders starts with that is already hidden or was declined,
+// so the user still hears that it was noticed. Returns a status message or ''.
+function knownPrefixNote(folders) {
+  const names = folders.flatMap(fp => fileOrder.filter(p => fileInfo.get(p).root === fp).map(p => fileInfo.get(p).name.replace(/\.fcs$/i, '')));
+  if (names.length < 2) return '';
+  const all = pre => pre && names.every(n => n.startsWith(pre) && n.length > pre.length);
+  const hid = (S.hidePrefixes || []).find(all), dec = (S.prefixDeclined || []).find(all);
+  const n = names.length + ' file names';
+  if (hid) return 'All ' + n + ' start with ' + hid + ', which is already hidden in sample names (Tools > Hide name prefixes).';
+  if (dec) return 'All ' + n + ' start with ' + dec + '. You chose to keep showing it; to hide it, use Tools > Hide name prefixes.';
+  return '';
+}
 function offerPrefixes(folders) {
   const found = repeatedPrefixes(folders), dlg = $('#autoPxDlg'), list = $('#apList');
+  if (!found.length) { const m = knownPrefixNote(folders); if (m) { note = m; refresh(); } }
   if (!found.length || dlg.open) return;
   list.replaceChildren();
   found.forEach(f => {
@@ -2067,12 +2080,33 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------------- folder dialog ---------------- */
+// What the folder dialog says about a prefix shared by the .fcs files directly in the folder.
+function folderPrefixMsg(d) {
+  const names = (d.fcs || []).map(n => n.replace(/\.fcs$/i, ''));
+  if (names.length < 2) return '';
+  let pre = names[0];
+  for (const n of names) while (pre && !n.startsWith(pre)) pre = pre.slice(0, -1);
+  const k = pre.lastIndexOf('_');
+  if (k < 1) return '';
+  pre = pre.slice(0, k + 1);
+  if (names.some(n => n.length <= pre.length)) return '';
+  const hid = (S.hidePrefixes || []).find(p => pre.startsWith(p)), all = 'All ' + names.length + ' file names start with ' + pre;
+  if (hid === pre) return all + ', which is already hidden in sample names.';
+  if (hid) return all + '. ' + hid + ' is already hidden; FlowGrid will offer to hide the rest when you import.';
+  if ((S.prefixDeclined || []).includes(pre)) return all + '. You chose to keep showing it (Tools > Hide name prefixes to hide it).';
+  return all + '. FlowGrid will offer to hide it in sample names when you import.';
+}
 async function browse(path) {
   const info = $('#fInfo'), list = $('#fList');
   try {
     const d = await (await api('/api/ls?path=' + encodeURIComponent(path))).json();
     $('#fPath').value = d.path;
     info.className = ''; info.textContent = d.nfcs + ' .fcs file' + (d.nfcs === 1 ? '' : 's') + ' directly in this folder; subfolders are imported too.';
+    const pm = folderPrefixMsg(d), pi = $('#fPrefix');
+    pi.textContent = pm; pi.hidden = !pm;
+    const loaded = S.folders.some(f => f.path === d.path);
+    if (loaded) { info.textContent += ' This folder is already loaded.'; }
+    $('#fImport').disabled = loaded; $('#fImport').title = loaded ? 'This folder is already in the Experiments panel' : '';
     list.replaceChildren();
     if (d.parent !== d.path) { const up = el('div', '', '↑  ..'); up.onclick = () => browse(d.parent); list.append(up); }
     d.dirs.forEach(n => { const r = el('div', '', n); r.onclick = () => browse(d.path.replace(/\/$/, '') + '/' + n); list.append(r); });
