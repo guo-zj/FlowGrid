@@ -16,7 +16,7 @@
       <button id="toolsBtn" class="ib" title="Tools" aria-label="Tools" aria-haspopup="menu" aria-expanded="false"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.3 2.2a3.2 3.2 0 0 0-3.9 4.2L2.3 10.5a1.3 1.3 0 0 0 0 1.9l1.3 1.3a1.3 1.3 0 0 0 1.9 0l4.1-4.1a3.2 3.2 0 0 0 4.2-3.9l-2 2-1.9-.4-.4-1.9z"/></svg></button>
       <div id="toolsMenu" class="menu" role="menu" hidden>
         <button id="tPrefix" role="menuitem" title="Leave out text at the start of sample names wherever they are shown; files are not renamed">Hide name prefixes…</button>
-        <button id="tGroup" role="menuitem">Kinetics grouping…</button>
+        <button id="tGroup" role="menuitem" title="Rules that find cell / condition, antigen, concentration and more in sample names, for grouping in Experiments and Kinetics">Grouping rules…</button>
       </div>
     </div>
   </div>
@@ -30,7 +30,7 @@
 <div id="main">
   <aside id="side">
     <section id="expSec">
-      <div class="shead"><span>Experiments</span><button id="addFolder" title="Add a folder">+ Folder</button></div>
+      <div class="shead"><span>Experiments</span><select id="treeGroup" aria-label="Group samples" title="Group the samples of each folder into virtual subfolders by a property found in their names (rules under Tools > Grouping rules). Files on disk are not moved."></select><button id="addFolder" title="Add a folder">+ Folder</button></div>
       <div id="applyBar" hidden></div>
       <div id="tree" tabindex="0"></div>
     </section>
@@ -151,12 +151,21 @@
 </dialog>
 <dialog id="groupDlg">
   <form method="dialog">
-    <h2>Kinetics grouping: find properties in sample names</h2>
+    <h2>Grouping rules: find properties in sample names</h2>
     <p class="mute">Each rule finds one property in a sample's name as shown (after hidden prefixes). Rules run from top to bottom, and each takes the text it matched out of the name before the next rule looks. Text no rule takes is shown as Left over.</p>
     <div id="grRules"></div>
     <button type="button" id="grAdd">+ Add a property</button>
     <div class="tblwrap grprev"><table id="grPrev" class="ptbl"></table></div>
     <div class="dbtns"><button type="button" id="grReset" class="left">Reset to the default rules</button><button type="button" id="grCancel">Cancel</button><button type="button" id="grOk" class="primary">Save</button></div>
+  </form>
+</dialog>
+<dialog id="autoPxDlg">
+  <form method="dialog">
+    <h2>Repeated text at the start of file names</h2>
+    <p id="apText"></p>
+    <div id="apList"></div>
+    <p class="mute">Files are not renamed. You can change this later under Tools &gt; Hide name prefixes.</p>
+    <div class="dbtns"><button type="button" id="apNo">Keep showing it</button><button type="button" id="apOk" class="primary">Hide it</button></div>
   </form>
 </dialog>
 <div id="pop" hidden></div>

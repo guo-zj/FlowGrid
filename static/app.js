@@ -9,7 +9,7 @@ const T = { lin: v => v, log: v => Math.log10(v > 1 ? v : 1), biex: v => Math.as
 const INV = { lin: u => u, log: u => Math.pow(10, u), biex: u => COF * Math.sinh(u * LN10) };
 const COLORS = ['#d1362b', '#1f77d0', '#1e9e58', '#b3579f', '#d98a14', '#0f9aa8', '#7a5cd6', '#6b7a1f'];
 
-const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], derived: [], kin: {}, hidePrefixes: [], nextPlot: 1, nextGate: 1 };
+const S = { folders: [], collapsed: [], active: null, plots: [], gates: [], derived: [], kin: {}, hidePrefixes: [], prefixDeclined: [], treeGroupBy: '', nextPlot: 1, nextGate: 1 };
 let tool = 'pointer', sel = null, focusId = null, draw = null, drag = null;   // sel is the selected gate object
 let note = null;  // one-off message (e.g. Apply gating result) shown until the active sample changes
 let applyMode = null;        // while choosing targets: {kind:'gates'|'param', src, checked:Set, name?, info?: Map(path -> reason or '')}
@@ -1008,8 +1008,30 @@ function renderTree() {
     c.onchange = () => { onchange(c.checked); renderTree(); };
     return c;
   };
-  const node = (n, root, top) => {
-    const wrap = el('div'), row = el('div', 'trow dir' + (top ? ' root' : '')), open = !S.collapsed.includes(n.path);
+  // Experiments grouping: files of each folder go into virtual subfolders by a property of their names.
+  const by = S.treeGroupBy && groupRules().some(r => r.name === S.treeGroupBy) ? S.treeGroupBy : '';
+  const gsel = $('#treeGroup');
+  gsel.replaceChildren(new Option('No grouping', ''));
+  groupRules().forEach(r => gsel.append(new Option('By ' + r.name, r.name)));
+  gsel.value = by; gsel.disabled = !!am;
+  const fileRow = f => {
+    fileOrder.push(f.path);
+    const short = fileInfo.get(f.path).short, r = el('div', 'trow file' + (f.path === S.active ? ' active' : ''));
+    if (am) {
+      const c = box(am.checked.has(f.path), false, on => on ? am.checked.add(f.path) : am.checked.delete(f.path), 'Apply gating to ' + short);
+      c.disabled = f.path === am.src || !eligible(f.path);
+      r.append(c);
+    }
+    r.append(el('span', 'nm', short + (am && f.path === am.src ? '  (source)' : ''))); r.title = f.path; r.dataset.path = f.path;
+    if (pm && f.path !== am.src) {
+      const why = am.info ? am.info.get(f.path) : 'checking…';
+      if (why) { const w = el('span', 'why', why); r.append(w); r.title = f.path + '\nCannot apply: ' + why; }
+    }
+    r.onclick = () => { if (am) { const c = r.querySelector('.ck'); if (!c.disabled) c.click(); } else setActive(f.path); };
+    return r;
+  };
+  const node = (n, root, top, dirName) => {
+    const wrap = el('div'), row = el('div', 'trow dir' + (top ? ' root' : '') + (n.virtual ? ' vgroup' : '')), open = !S.collapsed.includes(n.path);
     const caret = el('button', 'caret', open ? '\u2212' : '+'); caret.title = open ? 'Collapse' : 'Expand';
     row.append(caret);
     if (am) {
@@ -1019,34 +1041,28 @@ function renderTree() {
       row.append(c);
     }
     row.append(el('span', 'nm', n.name));
-    row.title = n.path;
+    if (n.virtual) row.append(el('span', 'ct', String(n.files.length)));
+    row.title = n.virtual ? n.tip : n.path;
     if (top && !am) { const x = el('button', 'x', '\u00d7'); x.title = 'Remove this folder from the workspace'; x.onclick = e => { e.stopPropagation(); removeFolder(root); }; row.append(x); }
     caret.onclick = e => { e.stopPropagation(); if (open) S.collapsed.push(n.path); else S.collapsed = S.collapsed.filter(c => c !== n.path); renderTree(); save(); };
     row.onclick = () => { const c = row.querySelector('.ck'); if (c) { if (!c.disabled) c.click(); } else caret.click(); };
     wrap.append(row);
     const kids = el('div', 'kids'); kids.hidden = !open;
-    n.dirs.forEach(d => kids.append(node(d, root, false)));
-    n.files.forEach(f => {
-      fileOrder.push(f.path); fileInfo.set(f.path, { name: f.name, root, short: shortName(f.name, n.name) });
-      const r = el('div', 'trow file' + (f.path === S.active ? ' active' : ''));
-      const short = shortName(f.name, n.name);
-      if (am) {
-        const c = box(am.checked.has(f.path), false, on => on ? am.checked.add(f.path) : am.checked.delete(f.path), 'Apply gating to ' + short);
-        c.disabled = f.path === am.src || !eligible(f.path);
-        r.append(c);
-      }
-      r.append(el('span', 'nm', short + (am && f.path === am.src ? '  (source)' : ''))); r.title = f.path; r.dataset.path = f.path;
-      if (pm && f.path !== am.src) {
-        const why = am.info ? am.info.get(f.path) : 'checking…';
-        if (why) { const w = el('span', 'why', why); r.append(w); r.title = f.path + '\nCannot apply: ' + why; }
-      }
-      r.onclick = () => { if (am) { const c = r.querySelector('.ck'); if (!c.disabled) c.click(); } else setActive(f.path); };
-      kids.append(r);
-    });
+    n.dirs.forEach(d => kids.append(node(d, root, false, d.name)));
+    n.files.forEach(f => fileInfo.set(f.path, { name: f.name, root, short: shortName(f.name, dirName) }));
+    if (by && !n.virtual && n.files.length) {
+      const rules = groupRules(), m = new Map();
+      n.files.forEach(f => { const v = extractKeys(fileInfo.get(f.path).short, rules)[by] ?? null; if (!m.has(v)) m.set(v, []); m.get(v).push(f); });
+      [...m.entries()].sort((a, b) => groupCmp(a[0], b[0])).forEach(([v, fs]) => {
+        const vn = { virtual: true, name: v === null ? '(no ' + by + ')' : v, path: n.path.replace(/\/$/, '') + '/#' + (v ?? ''), dirs: [], files: fs,
+          tip: by + ': ' + (v ?? 'not found') + '. A group made from the file names, not a folder on disk (Tools > Grouping rules).' };
+        kids.append(node(vn, root, false, dirName));
+      });
+    } else n.files.forEach(f => kids.append(fileRow(f)));
     wrap.append(kids);
     return wrap;
   };
-  S.folders.forEach(f => tree.append(node(f.tree, f.path, true)));
+  S.folders.forEach(f => tree.append(node(f.tree, f.path, true, f.tree.name)));
   $('#side').classList.toggle('applying', !!am);
   bar.hidden = !am;
   if (am) {
@@ -1100,6 +1116,7 @@ async function addFolder(path) {
   renderTree(); headers();
   if (!S.active && fileOrder.length) setActive(fileOrder[0]);
   save();
+  offerPrefixes([tree.path]);
 }
 function removeFolder(path) {
   S.folders = S.folders.filter(f => f.path !== path);
@@ -1728,14 +1745,13 @@ window.addEventListener('resize', () => { if (view === 'kin') scheduleKin(); });
 const toolsMenu = open => {
   $('#toolsMenu').hidden = !open; $('#toolsBtn').setAttribute('aria-expanded', open); $('#toolsBtn').classList.toggle('on', open);
   if (open) {
-    const g = $('#tGroup'), ok = view === 'kin';
-    g.disabled = !ok; g.title = ok ? 'Find cell, antigen and concentration in sample names, to group samples in Kinetics' : 'Open the Kinetics view to use grouping';
     $('#tPrefix').focus();
   }
 };
 $('#toolsBtn').onclick = () => toolsMenu($('#toolsMenu').hidden);
 $('#tPrefix').onclick = () => { toolsMenu(false); prefixDialog(); };
 $('#tGroup').onclick = () => { toolsMenu(false); groupDialog(); };
+$('#treeGroup').onchange = () => { S.treeGroupBy = $('#treeGroup').value; save(); renderTree(); headers(); refresh(); };
 $('#toolsMenu').onkeydown = e => {
   const items = [...$('#toolsMenu').querySelectorAll('button:not(:disabled)')], i = items.indexOf(document.activeElement);
   if (e.key === 'Escape') { e.stopPropagation(); toolsMenu(false); $('#toolsBtn').focus(); }
@@ -1743,6 +1759,47 @@ $('#toolsMenu').onkeydown = e => {
 };
 document.addEventListener('pointerdown', e => { if (!$('#toolsMenu').hidden && !e.target.closest('.toolswrap')) toolsMenu(false); }, true);
 function namesChanged() { renderTree(); headers(); refresh(true); if (view === 'kin') { kinFormKey = ''; runKin(); } }
+
+/* Repeated prefixes: offered for hiding when folders are added or an analysis is opened. */
+function repeatedPrefixes(folders) {
+  const out = [];
+  for (const fp of folders) {
+    const paths = fileOrder.filter(p => fileInfo.get(p).root === fp), names = paths.map(baseName);  // names as shown now
+    if (names.length < 2) continue;
+    let pre = names[0];
+    for (const n of names) while (pre && !n.startsWith(pre)) pre = pre.slice(0, -1);
+    const k = pre.lastIndexOf('_');
+    if (k < 1) continue;
+    pre = pre.slice(0, k + 1);
+    if ((S.hidePrefixes || []).includes(pre) || (S.prefixDeclined || []).includes(pre) || names.some(n => n.length <= pre.length)) continue;
+    const f = S.folders.find(x => x.path === fp), o = out.find(x => x.prefix === pre);
+    if (o) { o.n += names.length; o.where.push(f.tree.name); } else out.push({ prefix: pre, n: names.length, where: [f.tree.name] });
+  }
+  return out;
+}
+function offerPrefixes(folders) {
+  const found = repeatedPrefixes(folders), dlg = $('#autoPxDlg'), list = $('#apList');
+  if (!found.length || dlg.open) return;
+  list.replaceChildren();
+  found.forEach(f => {
+    const l = el('label', 'apitem'), c = el('input'); c.type = 'checkbox'; c.checked = true; c.dataset.prefix = f.prefix;
+    l.append(c, el('code', '', f.prefix), el('span', 'mute', 'starts all ' + f.n + ' file names in ' + f.where.join(', ')));
+    list.append(l);
+  });
+  $('#apText').textContent = found.length === 1 ? 'Every file in this folder starts with the same text. Hide it in sample names?' : 'The files in these folders start with the same text. Hide it in sample names?';
+  const done = hide => {
+    list.querySelectorAll('input').forEach(c => {
+      const p = c.dataset.prefix;
+      if (hide && c.checked) S.hidePrefixes = (S.hidePrefixes || []).concat(p);
+      else if (!(S.prefixDeclined || []).includes(p)) S.prefixDeclined = (S.prefixDeclined || []).concat(p);
+    });
+    save(); dlg.close(); namesChanged();
+  };
+  $('#apOk').onclick = () => done(true);
+  $('#apNo').onclick = () => done(false);
+  dlg.oncancel = e => { e.preventDefault(); done(false); };
+  dlg.showModal();
+}
 
 /* Tool: hide name prefixes */
 function suggestPrefixes() {
@@ -1781,7 +1838,7 @@ function prefixDialog() {
     if (!sug.length) { info.textContent = 'No common prefix found beyond what is listed.'; return; }
     ta.value = list().concat(sug).join('\n'); info.textContent = 'Added ' + sug.join(', ') + '.'; show();
   };
-  $('#pxOk').onclick = () => { S.hidePrefixes = list(); save(); dlg.close(); namesChanged(); };
+  $('#pxOk').onclick = () => { S.hidePrefixes = list(); S.prefixDeclined = (S.prefixDeclined || []).filter(x => !S.hidePrefixes.includes(x)); save(); dlg.close(); namesChanged(); };
   $('#pxCancel').onclick = () => dlg.close();
   show(); dlg.showModal(); ta.focus();
 }
@@ -1835,7 +1892,9 @@ function groupCmp(a, b) {
 function groupDialog() {
   const dlg = $('#groupDlg'), box = $('#grRules'), prev = $('#grPrev');
   let rules = JSON.parse(JSON.stringify(groupRules()));
-  const c = kcfg(), files = fileOrder.filter(p => fileInfo.get(p).root === c.folder);
+  // Preview the Kinetics folder in the Kinetics view, otherwise the active sample's folder.
+  const fld = view === 'kin' ? kcfg().folder : S.active && fileInfo.has(S.active) ? fileInfo.get(S.active).root : S.folders[0] && S.folders[0].path;
+  const files = fileOrder.filter(p => fileInfo.get(p).root === fld);
   const showPrev = () => {
     prev.replaceChildren();
     const res = files.map(p => [p, extractKeys(baseName(p), rules)]);
@@ -1888,7 +1947,8 @@ function groupDialog() {
     rules.forEach(r => { r.name = r.name.trim(); });
     S.kin.groups = { rules };
     if (S.kin.groupBy && !rules.some(r => r.name === S.kin.groupBy)) S.kin.groupBy = '';
-    save(); dlg.close(); kinFormKey = ''; runKin();
+    if (S.treeGroupBy && !rules.some(r => r.name === S.treeGroupBy)) S.treeGroupBy = '';
+    save(); dlg.close(); namesChanged();
   };
   $('#grCancel').onclick = () => dlg.close();
   build(); dlg.showModal();
@@ -2056,7 +2116,7 @@ document.addEventListener('keydown', e => {
 
 let saveT = 0;
 const wsData = () => ({
-  v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin, hidePrefixes: S.hidePrefixes,
+  v: 2, folders: S.folders.map(f => f.path), collapsed: S.collapsed, active: S.active, gates: S.gates, derived: S.derived, kin: S.kin, hidePrefixes: S.hidePrefixes, prefixDeclined: S.prefixDeclined, treeGroupBy: S.treeGroupBy,
   nextPlot: S.nextPlot, nextGate: S.nextGate,
   plots: S.plots.map(({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr }) => ({ id, gx, gy, gw, gh, sample, pop, x, y, xs, ys, xr, yr })),
 });
@@ -2078,7 +2138,7 @@ async function init() {
   for (const path of w.folders || []) {
     try { const tree = await (await api('/api/scan?path=' + encodeURIComponent(path))).json(); S.folders.push({ path: tree.path, tree }); } catch (e) {}
   }
-  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.derived = w.derived || []; S.kin = w.kin || {}; S.hidePrefixes = w.hidePrefixes || []; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
+  S.collapsed = w.collapsed || []; S.gates = w.gates || []; S.derived = w.derived || []; S.kin = w.kin || {}; S.hidePrefixes = w.hidePrefixes || []; S.prefixDeclined = w.prefixDeclined || []; S.treeGroupBy = w.treeGroupBy || ''; S.nextPlot = w.nextPlot || 1; S.nextGate = w.nextGate || 1;
   renderTree();
   S.active = w.active && fileInfo.has(w.active) ? w.active : null;
   // Workspaces saved before gates were per-file: those gates applied to everything, so give each file a copy.
@@ -2091,7 +2151,7 @@ async function init() {
   renderTree(); headers(); growGrid(); renderPops();
   if (S.active) setActive(S.active);
   const op = sessionStorage.getItem('flowgrid.opened');
-  if (op) { sessionStorage.removeItem('flowgrid.opened'); note = 'Opened ' + op + '. The previous analysis was backed up in ~/.flowgrid/backups.'; refresh(); }
+  if (op) { sessionStorage.removeItem('flowgrid.opened'); note = 'Opened ' + op + '. The previous analysis was backed up in ~/.flowgrid/backups.'; refresh(); offerPrefixes(S.folders.map(f => f.path)); }
 }
 $('#toolHint').textContent = TOOL_HINT.pointer;
 init();

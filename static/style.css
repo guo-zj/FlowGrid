@@ -254,3 +254,13 @@ button.ib.on { background: var(--accent); border-color: var(--accent); color: #f
 #kinTable td.g, #kinTable th.g { text-align: left; font-family: ui-monospace, monospace; font-size: 12px; }
 #kinTable th.g { font-family: inherit; }
 .kcm-sep { border-top: 1px solid #e6e9ec; margin: 4px 0; }
+
+/* Experiments grouping and the repeated-prefix prompt */
+#treeGroup { margin-left: auto; margin-right: 6px; font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--ink);
+  border: 1px solid var(--line); border-radius: 4px; background: #fff; padding: 1px 2px; max-width: 120px; }
+.trow.vgroup .nm { font-weight: 500; font-style: italic; }
+.trow.vgroup .ct { margin-right: 4px; }
+#autoPxDlg p { margin: 0 0 10px; }
+#autoPxDlg .mute { color: var(--mute); font-size: 12px; }
+.apitem { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.apitem code { font-family: ui-monospace, monospace; background: var(--accent-soft); padding: 1px 5px; border-radius: 3px; }
